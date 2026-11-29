@@ -1,6 +1,156 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.16 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.22 - Turbo Vision style text viewer for DOS (ASMC)
 ;
+; 3.22 FIX ROUND (sixth pass; the REAL exit-screen root cause):
+;   - FIXED (18, CRITICAL - "al salir el buffer de pantalla se restaura
+;     mal, como si se hubiera corrompido"): Init's screen save computed
+;     the page size AFTER "mov ds,vSeg" - "mov al,scrRows" fetched
+;     DS:[scrRows] with DS=B800 (VIDEO RAM), so the copy length came
+;     from the video content, not the variable. The clean emulator's
+;     zeroed page made the count 0: "rep movsw" copied NOTHING and svScr
+;     kept the RAM DOS leaves behind the image (masked by the zeroed
+;     test video AND zeroed test RAM - the restore wrote zeros identical
+;     to the pristine page, so every byte-exact check passed for three
+;     rounds). Real DOS returns leftover video junk: a SHORT save (the
+;     tail of svScr never filled) or a junk-sized sweep. Done then
+;     restored that unsaved memory over the shell screen at exit.
+;     Fix: scrRows*160 computed BEFORE the DS switch; the product parks
+;     in CX for BLKCP. Verified at binary level (the scrRows load now
+;     precedes mov ds,vSeg in both builds) and with dirty-RAM + dirty-
+;     svScr sessions: exit restore is byte-exact again.
+;   - FIXED (19, same class - "Up y Down dibujan mal" in real DOS):
+;     DrwUp1/DrwDn1 read "mov ax,linesVis" AFTER "mov ds,vSeg" - the
+;     slide count also came from video RAM. The emulator's zero made
+;     the count 0FFFFh (huge: the slide still covered the visible rows,
+;     so the tests passed); real DOS junk made it ARBITRARY - a partial
+;     slide, rows left unslid. Fix: (linesVis-1)*160 computed before the
+;     DS switch, parked in BX for the SI/DI/count setup.
+;   - AUDIT (class closed): all 8 "mov ds,ax" sites reviewed; KeyAvail/
+;     ReadKey/End-flush (DS=0/0040h, the BIOS ring) are intentional;
+;     SaveBox touches no data variables under DS=video; the es:[...]-
+;     absolute accesses are the BDA/video mode byte only.
+;
+; 3.21 FIX ROUND (fifth pass; prompt UX + exit-screen integrity):
+;   - FIXED (prompt caret): the Find/Scan/Back-find/Goto prompts ran
+;     with the cursor still hidden (Init sets CX=2000h before the
+;     load and nothing showed it again). PopAsk shows a visible
+;     cursor (AH=01, shape 0607h) once the box is up, AskPaint parks
+;     it at the end of the typed text (AH=02: row popRow+2, col
+;     popCol+1+askCnt) on every keystroke and backspace, and the
+;     prompt hides it again before restoring the screen behind the
+;     box. Done still restores the user's own shape/position.
+;   - FIXED (exit-screen integrity): see FIX B below.
+; 3.20 FIX ROUND (fourth pass; probe-driven, function-by-function):
+;   - FIXED (CRITICAL - Up/PgUp after End/Goto showed file-top lines
+;     with the right status line): the 3.19 vPos notes indexed the
+;     ring with BP, the HIGH word of the DI:BP counter ("(DI:BP) mod
+;     64 = BP mod 64" is inverted - 65536 = 1024*64, the remainder
+;     is the LOW word's). Below 64K lines BP = 0: every note landed
+;     in slot 0, slots 1..63 kept their boot values, and ScrUp's
+;     vPos[curLine-1] fetch read line 0's start. The five note sites
+;     (CFEND, CountFull @@cf0, WalkMax, GoLine, DoSearch) index DI.
+;   - NEW: vTag - every vPos entry carries the exact 32-bit line its
+;     start belongs to; every read validates it (ScrUp hot, ScrDn's
+;     frontier anchor, the PgDn re-anchor, DrwDn1's hot bottom, the
+;     DrwCnt/DoSearch top anchors). The 64-entry ring is aliased by
+;     any note 64 lines apart - the End/Goto walks note EVERY line,
+;     so deep scrolling after End/Goto could read a foreign line's
+;     start (the "Up y Down dibujan mal" class). A failed check
+;     falls back to an exact path: ScrUp to its rescan (re-anchored
+;     on the validated top or a GoLine walk), ScrDn to a top-anchored
+;     consume (or a GoLine walk with an EOF honesty check), PgDn/
+;     DrwDn1/DoSearch to GoLine. Init zeroes vTag so an unnoted slot
+;     reads stale, never a false match of leftover RAM.
+;   - FIXED (latent): DrwDn1's cold fill parsed the view from curPos,
+;     which 3.19's ScrDn leaves on the line BELOW the view - the fill
+;     would paint one page low. It re-anchors on the validated top
+;     first. DrwUp1's cold path is safe (ScrUp leaves curPos on the
+;     new top). Version stamp <4VIEW320>.
+; 3.19 FIX ROUND (third bug-report pass; full function review):
+;   - FIXED (search prompt): SaveBox pushed park/ES/DS but popped
+;     DS/park - "pop park" restored the pushed ES value (B800), so
+;     PopAsk painted the prompt row from DS:B800 (NUL): an empty box
+;     with no "Find:" text. Park is pushed LAST / popped FIRST now;
+;     ES stays pushed for the caller's single "pop es".
+;   - FIXED (Up): ScrUp's hot path popped cache[cHead-1] as "the line
+;     above the top" - true only in the pre-3.00 pre-counted design.
+;     ScrDn's CachePos records the FRONTIER, walks record every line
+;     to EOF: the pop landed linesVis lines off (Down+Up painted the
+;     discovered line at row 1; End+Up duplicated the last line). The
+;     new top's start now comes from vPos[curLine mod VPOSN].
+;   - FIXED (Down/PgDn): ScrDn consumed "the line at curPos" and
+;     called it the frontier - false after an Up or a search landing
+;     (the reader sits on the top there): totLines inflated and the
+;     reader crawled a page behind. The PgDn key then repainted the
+;     FULL view from curPos (the frontier): the view showed a page
+;     BELOW the status line and poisoned vPos/slots for later Downs.
+;     ScrDn anchors at vPos[(curLine+linesVis) mod VPOSN] (the true
+;     frontier, noted by every painter) and consumes exactly that
+;     line; Main's PgDn case re-anchors curPos on the new top before
+;     the repaint.
+;   - FIXED (Up after End/Goto/search): vPos only had the painted
+;     rows - the walkers/scans parsed lines without noting starts,
+;     so the first Up's vPos[curLine-1] fetch could read a slot
+;     aliased 64 lines back. WalkMax (BOF starts), CountFull (entry
+;     + CFEND), GoLine and DoSearch's scan now note vPos[line mod
+;     64] with the absolute number; the known-total End notes its
+;     landing top and the line above from the ring it just read.
+; 3.18 FIX ROUND (second bug-report pass):
+;   - FIXED (status %): the bottom->100% rule fired while the total
+;     was still the discovered-so-far frontier - in STDIN mode the
+;     view bottom ALWAYS touches the frontier, so the gauge read 100%
+;     for the whole pipe load. The rule now runs only with the total
+;     final (eofSeen); while a pipe loads the gauge is the plain
+;     curLine*100/totLines fraction again, and 100% appears at the
+;     bottom once the pipe drained (the original bug-5 report).
+;   - FIXED (status %, 8086 build): the percent divided by
+;     curLine+linesVis instead of the total (the 3.17 bottom test
+;     clobbered the divisor pair) - inflated mid-file percents.
+;     Hex mode's percent now divides by hexRows again (the divisor
+;     is the DX:AX the caller passes; it had drifted to totLines).
+;   - FIXED (view cache, hot Down): DrwDn1's hot path parsed the new
+;     bottom line into the OLD TOP's FIFO slot, but the 3.17 ring is
+;     the compile-time LINES_VIS (48) slots with a "line mod 48"
+;     discipline - at 80x25 (linesVis 23) the two disagreed and every
+;     hot Down moved the cache one slot off the canonical map: the
+;     view repaint read one page off (shifted rows / blank rows) and
+;     drifted further with each scroll. The hot parse now targets
+;     (curLine+linesVis-1) mod ringN and vSlot keeps its DrwUp1
+;     contract (the top's slot).
+;   - FIXED (status %, pipes): EOF on a pipe never set eofSeen - the
+;     file branch does at @@seof, so a DRAINED pipe kept a partial
+;     percent at the bottom forever (the original bug-5 report was a
+;     pipe: "Line 95/117 80%"). ScrDn's STDIN branch marks it now;
+;     totLines is exact there by construction.
+;   - FIXED (search): the forward scan trusted "the reader sits on
+;     the start of curLine" - false since the 3.00 lazy-load (after
+;     LoadFirst and after every Down the reader is ONE PAGE BELOW
+;     the view top). The scan started a full page below the view,
+;     missed matches on screen ("Text not found" for text in the
+;     window) and numbered the hit a page low: the status then
+;     disagreed with the view and Up/Down/PgDn rebuilt from the
+;     wrong base (the "window content disappears" report). The scan
+;     re-anchors at vPos[curLine mod VPOSN] - the top line's start,
+;     stored by every painter. Hex mode keeps the old anchor.
+; 3.17 FIX ROUND (bug-report pass):
+;   - FIXED (6/7, long files): the buffer chain outgrew the 64 KiB COM
+;     segment when the 50-row support landed (BUFSZ 32 KiB + RSLOTS 96
+;     slots + svScr 9600 ... > 64K), so vCache slots >= 25 wrapped onto
+;     the code and vPos/tBuf/hxBuf aliased into bBuf: the viewer lost
+;     track of its position on long files ("Line 94/?", PgDn-to-end
+;     blanking). BUFSZ is 16 KiB and RSLOTS 64 now; the file-mode ring
+;     is the compile-time LINES_VIS (48) so every slot-wrap constant
+;     matches the ring discipline (line mod 48).
+;   - FIXED (8, 4view386 on QEMU): the CPU guard read "bits 12-15 stuck
+;     set" as a pre-386 CPU, but that is ALSO the PUSHF signature of a
+;     real 386+ under a V86 monitor (EMM386/JEMM386). A 286-style shift
+;     probe now separates a real 8086/186 from a 386 in V86 mode, and
+;     the second probe tests IOPL+NT (7000h) so a 286 is refused again.
+;   - FIXED (3, help window): the key/description columns of the help
+;     text did not line up and F3/F9 were undocumented; helpTab is
+;     realigned and spells them out.
+;   - (1) search prompt: SaveBox parks PopAsk's SI before the video
+;     cursor load (already in this source - verified on the battery).
 ; 3.16: ONE REAL BUG FIXED + 386 BUILD SPEED-UPS + STATE-BLOCK SIZE TRIM.
 ;   - FIXED: the Info popup (I) showed the file's TIME where the DATE
 ;     belongs and the DATE where the TIME belongs. INT 21h AX=5700h
@@ -487,7 +637,7 @@
 ;       released mid-Draw. "jnz @@wr" loops while pressed and exits on
 ;       release, matching the comment.
 ;  199. ScrDn HEX MISSING CARRY CHECK: the hex branch of ScrDn did
-;       "add ax,LINES_VIS" without testing carry - the text branch has
+;       "add ax,linesVis" without testing carry - the text branch has
 ;       "jc @@s" but the hex branch omitted it. For curLine near 65535
 ;       the add wraps to a small value, the EOF guard passes, and ScrDn
 ;       advances curLine until it wraps to 0 (the view jumps from bottom
@@ -733,7 +883,7 @@
 ;       can never drift out of sync with the restore sets again (the
 ;       fix-186 class of hazard).
 ;  235. THE END CLAMP IS SUB/JAE: the totLines<=LINES_VIS branch
-;       (cmp/ja @F/xor/jmp @@endset) collapses to sub ax,LINES_VIS /
+;       (cmp/ja @F/xor/jmp @@endset) collapses to sub ax,linesVis /
 ;       jae @@endset / xor ax,ax - the borrow IS the "file fits the
 ;       screen" case, the fix-102 form. 5 bytes less, one branch less,
 ;       totLines==23 still clamps to 0.
@@ -1010,7 +1160,7 @@
 ;       through to the unified text-mode thumb code. One path.
 ;  204. DrwSt @@hs RENAMED to @@hshft (latent conflict with Main's
 ;       @@hs). mul cx replaced with shifts.
-;  205. ScrDn HEX CARRY CHECK: jc @@s added after add ax,LINES_VIS.
+;  205. ScrDn HEX CARRY CHECK: jc @@s added after add ax,linesVis.
 ;  206. MOUSE RELEASE-WAIT: jz → jnz (was inverted).
 ;
 ; Revision 2.01 fixes (172-186; the 2.00 audit pass - the 'I' hang, the
@@ -2767,15 +2917,20 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.16
-VMIN        equ 16                       ; Info date/time fix + 386 speed-ups
-LINES_VIS   equ 23                      ; content rows 1..23 (title row 0,
-                                        ; status row 24)
+VERMAJ      equ 3                       ; product version 3.22
+VMIN        equ 22                       ; real exit-screen save + segment-discipline audit
+; 3.17: LINES_VIS is the COMPILE-TIME maximum content rows supported.
+; Runtime height is linesVis (set in Init from BIOS 40h:84h).
+; Title=row 0, content=1..linesVis, status=linesVis+1. Total = linesVis+2.
+LINES_VIS   equ 48                      ; max content rows (mode co80,50 = 48 content)
 CACHE_SZ    equ 64                      ; scroll cache entries - a ring of
-CACHE_MSK   equ CACHE_SZ-1              ; line starts since fix 100 (48
-                                        ; were linear and shifted 180
-                                        ; bytes per CachePos once full)
-BUFSZ       equ 32768                   ; 32 KiB since fix 118 - free in
+CACHE_MSK   equ CACHE_SZ-1              ; line starts since fix 100
+BUFSZ       equ 16384                   ; 16 KiB (3.17 fix: 32 KiB + the
+                                        ; 50-row buffers outgrew the 64 KiB
+                                        ; COM segment - the tail of the
+                                        ; buffer chain wrapped onto the
+                                        ; code). BACKSCAN follows BUFSZ;
+                                        ; 6 reads per 96 KB (fix 42).
                                         ; the file since fix 115 (bBuf is a
                                         ; RAM offset): 12 reads per 385 KB
                                         ; (fix 42: buffered reads)
@@ -2792,14 +2947,18 @@ LBUFCAP     equ 254                     ; chars kept per line: the 256-byte
 HPOSMAX     equ LBUFCAP-LINEWID         ; last useful horizontal window
                                         ; (177 < 256: WrCntRow compares
                                         ; hPos's low byte, fix 66)
-RSLOTS      equ 46                      ; merged view-buffer slots (85):
-                                        ; slots 0..22 are the file view
-                                        ; cache, all 46 form the STDIN
-                                        ; scrollback ring (23 lines back)
+RSLOTS      equ 64                      ; STDIN scrollback slots (3.17
+                                        ; fix: 96 slots did not fit the
+                                        ; 64K COM segment together with
+                                        ; the 50-row buffers - the tail
+                                        ; of the chain wrapped onto the
+                                        ; code). 64 >= 2x the 23-row view.
+                                        ; uses 0..linesVis-1; STDIN uses all
+                                        ; as scrollback ring (~2x max view)
 SLOTSZ      equ 256                     ; slot bytes: LBUFCAP chars + NUL
                                         ; + length byte; 256 keeps the
                                         ; AH-trick slot addressing alive
-VPOSN       equ 32                      ; vPos entries (line j -> j and 31)
+VPOSN       equ 64                      ; vPos entries (power-of-2 >= LINES_VIS)
 ATTR_CONT   equ 1Fh
 ATTR_HDR    equ 30h
 ATTR_STAT   equ 30h
@@ -2815,7 +2974,7 @@ A_SCRL      equ ATTR_SCRL*256
 A_THMB      equ ATTR_THMB*256
 A_POP       equ ATTR_POP*256
 HLP_W       equ 46                      ; help text width inside the borders
-HLP_N       equ 19                      ; help lines (helpTab)
+HLP_N       equ 20                      ; help lines (helpTab)
 ABT_W       equ 36                      ; about text width inside the borders
 ABT_N       equ 7                       ; about lines (aboutTab)
 WWIN        equ HLP_W+2                 ; widest window incl. borders
@@ -3023,11 +3182,20 @@ PopCorner macro
 ; around the loop - SI would eat it, and 2.00 painted the prompt
 ; row from CODE BYTES (garbage) once the loop was done.
 SaveBox macro park
-        mov si,popOff                   ; read BEFORE the DS switch
-        push es, ds                     ; SMART.INC multi push
+        ; 3.17 moved park's push BEFORE "mov si,popOff" (right idea) but
+        ; kept the pop order: pushes park,ES,DS with pops DS,park made
+        ; "pop park" restore the pushed ES VALUE (B800 - the video segment
+        ; the last paint left in ES), so PopAsk drew its prompt row from
+        ; DS:B800 (NUL bytes): the empty search box of the 3.18 report.
+        ; 3.19: park is pushed LAST (stack top) and popped FIRST - pop
+        ; park, pop ds - leaving ES pushed exactly as PopAsk's/PopUp's
+        ; single exit "pop es" expects. Park is still saved before any
+        ; use of SI as the video cursor (the 3.17 lesson stands).
+        push es, ds                     ; ES stays pushed for the caller
         ifnb <park>
-        push park                       ; the parked register rides the
-        endif                           ; loop (fix 173)
+        push park                       ; parked LAST: popped FIRST
+        endif
+        mov si,popOff                   ; video cursor (park already saved)
         mov ax,vSeg
         mov ds,ax
         mov ax,ss                       ; data segment (COM: SS==DS)
@@ -3041,7 +3209,7 @@ SaveBox macro park
                 dec dx
         .untilz
         ifnb <park>
-        pop park                        ; the parked register back
+        pop park                        ; SI = prompt pointer again
         endif
         pop ds
         endm
@@ -3213,7 +3381,8 @@ MAPROW macro
         pop eax                         ; EAX = the travel (DX:AX)
         mov ecx,ebx                     ; ECX = the clicked row R
         mul ecx                         ; EDX:EAX = R*travel, unsigned
-        mov ecx,LINES_VIS-1             ; / 22
+        movzx ecx,word ptr linesVis
+        dec ecx                         ; / (linesVis-1)
         div ecx                         ; EAX = the exact target line
         shld edx,eax,16                 ; DX:AX = the target (AX is its
         else                            ; low word already)
@@ -3233,8 +3402,9 @@ MAPROW macro
         adc bx,0                        ; P2 = m_hi + carry (< 22)
         mov dx,bx                       ; dividend P2:P1:P0
         mov ax,cx
-        mov bx,LINES_VIS-1              ; / 22
-        div bx                          ; AX = q1 (fits), DX = r1 < 22
+        mov bx,linesVis
+        dec bx                          ; / (linesVis-1)
+        div bx                          ; AX = q1 (fits), DX = r1
         mov cx,ax                       ; park q1
         pop ax                          ; AX = P0
         div bx                          ; AX = q0
@@ -3359,16 +3529,45 @@ if USE386
         pushf
         pop ax
         test ax,0F000h
-        jnz @@oldcpu                    ; stuck set: 8086/80186
-        or ax,4000h                     ; try to SET NT (bit 14)
+        jz @@ioplprobe                  ; cleared: 286 or better - probe on.
+                                        ; STUCK SET is NOT proof of an 8086:
+                                        ; it is also the PUSHF image a real
+                                        ; 386+ returns in VIRTUAL-8086 mode
+                                        ; (EMM386/JEMM386/Windows DOS boxes
+                                        ; force bits 12-15 to 1 - the
+                                        ; "requires a 386" report from QEMU,
+                                        ; whose FreeDOS boots JEMM386). The
+                                        ; 286-style shift probe tells the
+                                        ; two apart (8086-safe only): a 286+
+                                        ; masks CL to 5 bits, an 8086/186
+                                        ; shifts the full count.
+        mov ax,7000h                    ; any nonzero value
+        mov cl,33                       ; 33 and 31 share the mask -> 1
+        shr ax,cl                       ; 286+: 7000h >> 1 = 3800h
+        cmp ax,3800h                    ; 8086/186: 33 shifts -> 0
+        je @@cpusok                     ; masked: a 286+ in V86 - only a
+        jmp @@oldcpu                    ; 386 can V86: RUN.
+@@ioplprobe:
+        or ax,7000h                     ; try to SET IOPL (12-13) AND NT
         push ax
         popf
         pushf
         pop ax
         push cx
         popf                            ; the caller's flags back (NT off:
-        test ax,4000h                   ; a stuck NT breaks interrupt returns)
-        jnz @@cpusok                    ; NT stuck: a 386 (fix 137: the
+        and ax,0F000h                   ; 3.21 FIX: compare ONLY bits 12-15.
+        cmp ax,7000h                    ; PUSHF's image has BIT 1 set on
+        je @@cpusok                     ; EVERY x86, so the old full
+                                        ; "cmp ax,7000h" compared AX=7002h
+                                        ; against 7000h and NEVER matched -
+                                        ; not even on a real 386 in plain
+                                        ; real mode: the build printed
+                                        ; "requires a 386" everywhere. The
+                                        ; V86 path still reaches the shift
+                                        ; probe below (bug 8's QEMU).
+                                        ; On a 286 only NT (4000h) sticks
+                                        ; (the 286 forces bits 12-13 to 0 in
+                                        ; real mode): 4000h != 7000h, refused.
 @@oldcpu:                               ; fall-through IS the pre-386 path,
                                         ; the explicit JMP is gone)
         mov dx,offset s386
@@ -3524,16 +3723,37 @@ Init proc
         ; (the mod-23 view cache), STDIN turns all 46 slots into its
         ; scrollback ring
         .if (isFile)
-                mov ringN,LINES_VIS
-        .else
+                mov ringN,LINES_VIS     ; 3.17 FIX: the file-mode ring is the
+                                        ; compile-time slot count, NOT the
+                                        ; runtime view height: every slot
+                                        ; wrap in DrwUp1 (LINES_VIS-1) and
+                                        ; in DrwCnt/DrwDn1's cold fills
+                                        ; (wrap at LINES_VIS*SLOTSZ) is the
+                                        ; CONSTANT, so the discipline must
+                                        ; be "line mod 48". With
+                                        ; ringN=linesVis=23 at 80x25 the
+                                        ; walk wrote past the ring (slots
+                                        ; >= 23: wrong lines; past slot 25
+                                        ; the wrapped offsets hit the code).
+                                        ; ringN >= linesVis at every height,
+                                        ; so RingPaint still covers the view;
+                                        ; the vCache clear covers 48 slots.
+.else
                 mov ringN,RSLOTS
-        .endif
+.endif
         mov di,offset vCache
         mov ah,byte ptr ringN
         xor al,al                       ; CX = ringN*256 (fix 119: file mode
         mov cx,ax                       ; clears 23 slots, not 46 - no read
         xor ax,ax                       ; exists below the ring) - AX = 0:
         BLKFIL                          ; the wide clear
+        ; 3.20: vTag starts ZEROED - an unnoted slot must read as stale
+        ; (the fallbacks), never as a false tag match of the RAM DOS
+        ; leaves behind the image
+        mov di,offset vTag
+        mov cx,VPOSN*4
+        xor ax,ax
+        BLKFIL
 
         ; fix 171: accelerate keyboard typematic on AT+ (30 cps,
         ; 250 ms delay) for faster Up/Down/PgUp/PgDn scroll. The IBM
@@ -3581,16 +3801,36 @@ Init proc
         mov es,ax
         mov bl,es:[49h]
         mov svMode,bl                  ; the mode at entry (fix 71)
-        .if (bl!=2 && bl!=3 && bl!=7)  ; not an 80x25 text mode: modes 0/1
-                mov ax,0003h           ; are 40-column (the 80x25 layout
-                int 10h                ; corrupted them too, fix 71), 4+
-                mov bl,3               ; are graphics. Force mode 3 and
-                mov svForced,1         ; remember it for Done (fix 71)
+        mov al,es:[84h]                ; rows-1 (0 = 25-line, common on CGA)
+        inc al
+        .if (al < 25 || al > 60)       ; sanity: force 25 if bogus
+                mov al,25
+        .endif
+        mov scrRows,al
+        .if (bl!=2 && bl!=3 && bl!=7)  ; not an 80-col text mode
+                mov ax,0003h
+                int 10h
+                mov bl,3
+                mov svForced,1
+                mov scrRows,25
         .endif
         .if (bl==7)
                 mov word ptr vSeg,0B000h
         .endif
         pop es
+        ; 3.17: runtime content height = total rows - 2 (title + status)
+        ; clamped to 2..LINES_VIS (min 2 so linesVis-1 is never 0 for
+        ; MAPROW/DrwBar DIV). Then refresh ringN for file mode.
+        mov al,scrRows
+        sub al,2
+        .if (al < 2)
+                mov al,2
+        .elseif (al > LINES_VIS)
+                mov al,LINES_VIS
+        .endif
+        xor ah,ah
+        mov linesVis,ax                 ; 3.17 FIX: no ring refresh here -
+                                        ; ringN stays LINES_VIS in file mode
         ; blink ON (fix 70): the loading "..." carries attribute bit 7,
         ; which only blinks while the BIOS blink state is enabled - a
         ; previous program may have switched to "bright backgrounds"
@@ -3611,13 +3851,34 @@ Init proc
         int 10h                         ; CX=shape, DX=position
         mov svShape,cx
         mov svCurs,dx
+        ; 3.22 FIX (the "al salir el buffer de pantalla se corrompe"
+        ; report): the page size is computed BEFORE DS switches to the
+        ; video segment. The 3.17 edit put "mov al,scrRows" AFTER
+        ; "mov ds,vSeg", so the fetch rode DS=B800 - VIDEO RAM: the
+        ; emulator's clean page returned 0 -> CX=0 -> "rep movsw"
+        ; copied NOTHING and svScr kept the RAM DOS leaves behind the
+        ; image (masked by the zeroed test video: source and
+        ; destination were both zero, so the no-op restore looked
+        ; byte-exact); real DOS returned leftover video junk as the
+        ; row count and the save ran short (or swept svScr+ with a
+        ; junk-sized length). Done then restored that unsaved junk
+        ; over the user's shell screen at exit. scrRows is read while
+        ; DS is still the data segment; the product parks in CX.
+        if USE386
+        movzx cx,byte ptr scrRows
+        else
+        xor cx,cx
+        mov cl,scrRows
+        endif
+        mov ax,160
+        mul cx                          ; AX = scrRows*160 (DX dead: svCurs
+        mov cx,ax                       ; is already saved)
         push ds
         mov ax,vSeg
         mov ds,ax
         xor si,si
         mov di,offset svScr
-        mov cx,4000
-        BLKCP                           ; video page -> svScr (fix 36)
+        BLKCP                           ; video page -> svScr (CX bytes)
         pop ds
 
         ; hide cursor before the (possibly long) load
@@ -3859,10 +4120,23 @@ StatLoad proc
         mov si,offset stBuf            ; whole video page for the entire
         add si,ax                       ; load: the reported second-launch
         shl ax,1                       ; hang, both builds. Now the dots
-        mov es,vSeg                     ; repaint is 3 iterations and the
-        mov di,24*160+2                ; marker finally blinks where fix
-        add di,ax                       ; 70 wanted it: column 1+the dots'
-        mov ah,ATTR_STAT or 80h        ; offset of row 25, blink bit set
+        mov es,vSeg
+        ; 3.17: status row = linesVis+1
+        push ax
+        mov ax,linesVis
+        inc ax
+        mov cx,160
+        mul cx
+        if USE386
+        add ax,2                        ; 386: shorter when flags dead (P480)
+        else
+        inc ax
+        inc ax                          ; 8086: faster than add ax,2 (P496)
+        endif
+        mov di,ax
+        pop ax
+        add di,ax                       ; + dots offset
+        mov ah,ATTR_STAT or 80h        ; blink bit set
         .while (byte ptr [si])
                 lodsb
                 stosw
@@ -3941,7 +4215,13 @@ ShowProg proc uses ax bx cx dx si di
         mov si,ax                      ; repaints 320 times but the count
         mov cx,ax                      ; changes ~20 of them (1 DIV + 1
         mov es,vSeg                    ; compare replace 40+ STOSW each)
-        mov di,24*160+2+58*2           ; row 24, column 58
+        ; 3.17: status row = linesVis+1, column 58
+        mov ax,linesVis
+        inc ax
+        mov cx,160
+        mul cx
+        add ax,2+58*2
+        mov di,ax
         mov ax,A_STAT or 0DBh          ; the filled part first
         rep stosw                      ; (CX=0: a no-op)
         mov cx,20
@@ -4046,20 +4326,28 @@ LoadFirst proc
         CLR32 totLines
         CLR32 curPos
         call SeekSoft
-        .while (word ptr totLines < LINES_VIS)
+        .while (word ptr totLines < linesVis)
                 mov bx,word ptr totLines
                 SLOTPTR di,offset vCache,bl
                 mov wDest,di
                 mov si,word ptr totLines
                 shl si,2
+                mov ax,word ptr totLines
+                mov dx,word ptr totLines+2
+                mov word ptr vTag[si],ax        ; 3.20: the tag = the line
+                mov word ptr vTag[si+2],dx
                 VPSTORE si
                 call RdLine
                 mov wDest,offset lBuf
                 .break .if (!al)
                 INC32 totLines
         .endw
-        .if (word ptr totLines == LINES_VIS)
-                mov si,LINES_VIS*4
+        mov ax,linesVis
+        .if (word ptr totLines == ax)
+                mov si,ax
+                shl si,2                ; linesVis*4
+                mov word ptr vTag[si],ax        ; 3.20: tag = linesVis
+                mov word ptr vTag[si+2],0       ; (the below-line entry)
                 VPSTORE si
         .else
                 mov eofSeen,1
@@ -4077,7 +4365,7 @@ LoadFirst endp
 ; slot (fixes 50/85: line j lives in slot j mod RSLOTS, no copy pass).
 ;------------------------------------------------------------------------------
 FillStdin proc
-        mov cx,LINES_VIS
+        mov cx,linesVis
         .repeat
                 mov ax,rIdx
                 SLOTPTR di,offset vCache,al      ; parse into slot rIdx
@@ -4119,7 +4407,7 @@ RingPaint proc uses ax bx cx dx si di bp
         add ax,offset vCache            ; (ringN < 256); -3 keeps the native
         mov dx,ax                       ; immediate shift. DX is free:
         mov di,160+2                    ; WrCntRow never touches it
-        mov cx,LINES_VIS
+        mov cx,linesVis
         .repeat
                 mov bp,di
                 push cx
@@ -4182,15 +4470,45 @@ Main proc
         .case 50h                       ; Down
                 call ScrDn
         .case 49h                       ; PgUp
-                .for (cx=LINES_VIS: cx: cx--)
+                mov cx,linesVis
+                .for (: cx: cx--)
                         call ScrUp      ; CX survives ScrUp too (fix 117:
                         or moved,al     ; Seek preserves it)
                 .endf
         .case 51h                       ; PgDn
-                .for (cx=LINES_VIS: cx: cx--)
+                mov cx,linesVis
+                .for (: cx: cx--)
                         call ScrDn      ; CX survives (RdLine's uses list,
                         or moved,al     ; SeekSoft 117; fix 101)
                 .endf
+                ; 3.19 FIX: DrwCnt's cold fill parses from curPos - after
+                ; the loop the reader sits on the FRONTIER (the line below
+                ; the new bottom), so the view showed a page BELOW the
+                ; status line and the misplaced fill poisoned vPos/slots
+                ; for later Downs. Re-anchor on the new top: the slot is
+                ; the pre-PgDn paint's below-line note (or ScrDn's own),
+                ; exact for any file position. File mode only: STDIN's
+                ; RingPaint never touches vPos.
+                .if (isFile && moved)
+                        mov bx,word ptr curLine
+                        mov ax,bx
+                        mov dx,word ptr curLine+2
+                        and bx,VPOSN-1
+                        shl bx,2        ; BX = (curLine mod 64)*4
+                        cmp word ptr vTag[bx],ax        ; 3.20: VALIDATE -
+                        jne @@pdwlk     ; a walk-aliased slot would make
+                        cmp word ptr vTag[bx+2],dx      ; the cold fill
+                        jne @@pdwlk     ; parse a FOREIGN top line
+                        mov ax,word ptr vPos[bx]
+                        mov dx,word ptr vPos[bx+2]
+                        mov word ptr curPos,ax
+                        mov word ptr curPos+2,dx
+                        jmp @@pdrd
+@@pdwlk:                ; 3.20: stale: GoLine re-derives the top exactly
+                        ; (CX is free: the PgDn loop ended)
+                        GET32 curLine,cx,si
+                        call GoLine
+@@pdrd:         .endif
         .case 47h                       ; Home
                 xor al,al
                 .if (isFile)
@@ -4224,7 +4542,12 @@ Main proc
                                         ; repainted the unchanged view
                 .if (hexMode)           ; fix 177: the last hex ROW, not the
                         HEXROWS          ; DX:AX = hex rows (2.10/246)
-                        CLAMP32 @@hset, LINES_VIS ; dump fits the screen
+                        mov bx,linesVis         ; 3.17 runtime
+                        sub ax,bx
+                        sbb dx,0
+                        jnc @@hset
+                        xor ax,ax
+                        xor dx,dx
 @@hset:                 CMP32J dx,ax,curLine,@@hmo,@@hno
 @@hmo:                  SET32 curLine,ax,dx
                         mov al,1
@@ -4251,7 +4574,12 @@ Main proc
                         CPY32 tmpPos,totLines           ; save total
                         .if (bl)                        ; KNOWN (3.02c):
                                 GET32 totLines,ax,dx
-                                CLAMP32 @@ef, LINES_VIS 
+                                mov bx,linesVis         ; 3.17 runtime
+                                sub ax,bx
+                                sbb dx,0
+                                jnc @@ef
+                                xor ax,ax
+                                xor dx,dx
 @@ef:                           cmp dx,word ptr curLine+2
                                 jne @@doend
                                 cmp ax,word ptr curLine
@@ -4344,16 +4672,57 @@ Main proc
                         ; place reader on last-view top from cache
                         mov ax,di
                         mov dx,bp
-                        CLAMP32 @@ecl, LINES_VIS 
+                        mov bx,linesVis         ; 3.17 runtime
+                        sub ax,bx
+                        sbb dx,0
+                        jnc @@ecl
+                        xor ax,ax
+                        xor dx,dx
 @@ecl:                  .if (ax || dx)
+                                mov cx,ax               ; 3.19: low16(curLine)
+                                push dx                 ; 3.20: curLine's high
+                                push dx                 ; word (the tags)
                                 mov si,cHead
-                                sub si,LINES_VIS
+                                sub si,linesVis
                                 and si,CACHE_MSK
                                 shl si,2
                                 mov ax,word ptr cache[si]
                                 mov word ptr curPos,ax
                                 mov ax,word ptr cache[si+2]
                                 mov word ptr curPos+2,ax
+                                ; 3.19: the known-total path's tail walk
+                                ; numbers lines from the seek point, so it
+                                ; notes no vPos - record the landing top
+                                ; and the line above it (the first Up's
+                                ; fetch) straight from the ring, which the
+                                ; walk filled with consecutive starts.
+                                mov bx,cx
+                                and bx,VPOSN-1
+                                shl bx,2
+                                mov ax,word ptr curPos
+                                mov word ptr vPos[bx],ax
+                                mov ax,word ptr curPos+2
+                                mov word ptr vPos[bx+2],ax
+                                pop ax                  ; 3.20: high(curLine)
+                                mov word ptr vTag[bx],cx
+                                mov word ptr vTag[bx+2],ax
+                                pop dx                  ; high(curLine)
+                                mov ax,cx
+                                sub ax,1                ; low(curLine-1), CF
+                                sbb dx,0                ; high(curLine-1)
+                                push ax
+                                push dx
+                                mov bx,ax
+                                and bx,VPOSN-1
+                                shl bx,2                ; slot(curLine-1)
+                                mov ax,word ptr cache[si-4]
+                                mov dx,word ptr cache[si-2]
+                                mov word ptr vPos[bx],ax
+                                mov word ptr vPos[bx+2],dx
+                                pop dx                  ; high(curLine-1)
+                                pop ax                  ; low(curLine-1)
+                                mov word ptr vTag[bx],ax
+                                mov word ptr vTag[bx+2],dx
                         .else
                                 mov si,cHead
                                 sub si,cCnt
@@ -4382,7 +4751,12 @@ Main proc
                                 ; honest end of the discovery.
                                 mov ax,di
                                 mov dx,bp
-                                CLAMP32 @@ucl, LINES_VIS 
+                                mov bx,linesVis         ; 3.17 runtime
+                                sub ax,bx
+                                sbb dx,0
+                                jnc @@ucl
+                                xor ax,ax
+                                xor dx,dx
 @@ucl:                          SET32 curLine,ax,dx
                         .endif
                         call SeekSoft
@@ -4570,15 +4944,20 @@ Main proc
                                         .else
                                                 mov ax,di           ; DI:BP = lines proven
                                                 mov dx,bp           ; (DI low, BP high)
-                                                CLAMP32 @@gcl, LINES_VIS 
+                                                mov bx,linesVis         ; 3.17 runtime
+                                                sub ax,bx
+                                                sbb dx,0
+                                                jnc @@gcl
+                                                xor ax,ax
+                                                xor dx,dx
 @@gcl:                                   SET32 curLine,ax,dx
                                          .if (ax || dx)
                                                 ; the same cache read as
                                                 ; End: cHead-1 is the last
                                                 ; proven line's start, the
-                                                ; top line sits 23 back
+                                                ; top line sits linesVis back
                                          mov si,cHead
-                                         sub si,LINES_VIS
+                                         sub si,linesVis
                                          and si,CACHE_MSK
                                          shl si,2
                                          mov ax,word ptr cache[si]
@@ -4700,7 +5079,7 @@ MousePoll proc
         jz @@done
         shr cx,3                        ; /8 -> column (one SHR on 386+)
         shr dx,3                        ; /8 -> row
-        .if (cx==78 && dx>=1 && dx<=LINES_VIS && isFile)
+        .if (cx==78 && dx>=1 && dx<=linesVis && isFile)
                                         ; the thumb needs a seekable file:
                                         ; a pipe has no line N (fix 50)
                 dec dx                  ; thumb row 0..LINES_VIS-1
@@ -4714,9 +5093,9 @@ MousePoll proc
                         HEXROWS         ; DX:AX = hex rows (2.10/246)
                         test dx,dx
                         jnz @@hcl       ; > 65535 rows: travel exists
-                        cmp ax,LINES_VIS
+                        cmp ax,linesVis
                         jbe @@done      ; dump fits: no travel
-@@hcl:                  sub ax,LINES_VIS
+@@hcl:                  sub ax,linesVis
                         sbb dx,0        ; DX:AX = travel = rows - 23
                         MAPROW          ; 2.10 (248): DX:AX = row*travel/22
                                         ; EXACTLY - the 3-word product and
@@ -4730,9 +5109,9 @@ MousePoll proc
                 GET32 totLines,ax,dx
                 test dx,dx                ; 2.10 (243): the 32-bit pair test
                 jnz @@mcl               ; keeps the "whole file on screen"
-                cmp ax,LINES_VIS        ; unsigned early exit (0 lines or
+                cmp ax,linesVis         ; unsigned early exit (0 lines or
                 jbe @@done              ; no travel)
-@@mcl:          sub ax,LINES_VIS
+@@mcl:          sub ax,linesVis
                 sbb dx,0                ; DX:AX = travel = tot - 23
                 MAPROW                  ; 2.10 (248): the exact inverse of
                                         ; DrwBar (see the macro) - MUL/DIV
@@ -4845,18 +5224,58 @@ ScrUp proc
                 ret
         .endif
         .if (cCnt)
+                ; 3.20: VALIDATE the fetch. vPos[curLine-1] is trusted
+                ; only when its tag matches: the End/Goto walks note
+                ; EVERY line, so slot(L) can hold a later note for L+64k
+                ; (3.19's "the frontier is < curLine+linesVis+64" bound
+                ; holds for the frontier notes only, not for the walks -
+                ; the probe's End+Up x43/x45 and Goto+Up x70 caught it).
+                mov ax,word ptr curLine
+                mov dx,word ptr curLine+2
+                sub ax,1
+                sbb dx,0                ; DX:AX = curLine-1 (the new top)
+                mov si,ax
+                and si,VPOSN-1
+                shl si,2
+                cmp word ptr vTag[si],ax
+                jne @@upslow
+                cmp word ptr vTag[si+2],dx
+                jne @@upslow
                 DEC32 curLine
                 dec cCnt
                 dec cHead
                 and cHead,CACHE_MSK     ; pop the top entry (ring, 100)
-                mov bx,cHead
-                shl bx,2                ; *4 (SMART.INC: 1-bit steps on 8086)
-                mov ax,word ptr cache[bx]
-                mov dx,word ptr cache[bx+2]
+                mov bx,si               ; BX = ((curLine-1) mod 64)*4
+                mov ax,word ptr vPos[bx]
+                mov dx,word ptr vPos[bx+2]
                 SET32 curPos,ax,dx
                 call SeekSoft           ; inside the block: no DOS (fix 48)
                 mov al,1
                 ret
+@@upslow:
+                ; 3.20: the slot is aliased: fall to the exact rescan -
+                ; but tmpPos must be the TOP's start: re-anchor first.
+                ; The top's own slot is validated too: fresh = fetch it;
+                ; stale = a GoLine walk (exact, heals the tags below).
+                mov bx,word ptr curLine
+                mov ax,bx
+                mov dx,word ptr curLine+2
+                and bx,VPOSN-1
+                shl bx,2
+                cmp word ptr vTag[bx],ax
+                jne @@upgo
+                cmp word ptr vTag[bx+2],dx
+                jne @@upgo
+                mov ax,word ptr vPos[bx]
+                mov word ptr curPos,ax
+                mov ax,word ptr vPos[bx+2]
+                mov word ptr curPos+2,ax
+                jmp @@upres
+@@upgo:         push cx                 ; PgUp/PgDn count their loop in CX
+                GET32 curLine,cx,si
+                call GoLine
+                pop cx
+@@upres:
         .endif
 
         ; --- slow path: exact rescan (fix 8) ---
@@ -4960,7 +5379,8 @@ ScrDn proc
         .if (hexMode)                  ; fix 177: EOF is fileSize, not
                 if USE386              ; totLines - 2.00 blocked a binary's
                 mov     eax,dword ptr curLine  ; hex view at its TEXT line count.
-                add     eax,LINES_VIS          ; 2.10 (243): the 2.02 "jc @@s"
+                movzx   edx,word ptr linesVis
+                add     eax,edx                ; 2.10 (243): the 2.02 "jc @@s"
                 cmp     eax,10000000h  ; 2.13 (258): the 2.12 removal was
                 jae     @@s            ; wrong about the SHIFT: at
                 shl     eax,4          ; curLine+23 == 2^28 the shl x16
@@ -4970,7 +5390,7 @@ ScrDn proc
                 else
                 GET32 curLine,ax,dx      ; 2.10 (247): the x16 rides the
                                          ; PAIR - four shl/rcl steps
-                add ax,LINES_VIS               ; (FastMul 16 retired here: its
+                add ax,linesVis               ; (FastMul 16 retired here: its
                 adc dx,0                       ; contract multiplies the 16-bit
                 cmp     dx,1000h       ; 2.13 (258): the same 2^28 cap -
                 jae     @@s            ; the shl chain wraps the 0100h
@@ -5006,7 +5426,7 @@ ScrDn proc
                 ; the cache free of past-EOF entries.
                 .if (eofSeen)
                         GET32 curLine,ax,dx
-                        add ax,LINES_VIS        ; 2.10 (243): the "wrapped:
+                        add ax,linesVis        ; 2.10 (243): the "wrapped:
                         adc dx,0                ; at the end" jc is dead -
                                                 ; curLine <= totLines-23
                                                 ; keeps the add < 2^32
@@ -5016,22 +5436,104 @@ ScrDn proc
                         cmp ax,word ptr totLines
                         jae @@s
                 .endif
-@@sdn:          call CachePos
-                mov cntMode,1           ; 2.02d: consume-only RdLine - ScrDn only
-                call RdLine             ; needs the next line start (EOF check +
-                mov cntMode,0           ; reader advance), not the text. The
-                                        ; store scanner was ~44 cyc/byte, consume
-                                        ; is ~22 - 2x faster, matching Up's speed
+@@sdn:          ; 3.19 FIX (Down/PgDn drew a page below the status):
+                ; the consume must parse the TRUE frontier line
+                ; (curLine+linesVis - the line below the view), not
+                ; "whatever curPos holds". 3.20: the anchor is VALIDATED
+                ; (vTag): the walks note every line and alias the 64-entry
+                ; ring, so a stale slot would consume a FOREIGN line. The
+                ; frontier's start is the below-line vPos entry, noted by
+                ; every painter and by the post-consume note below.
+                mov ax,word ptr curLine
+                add ax,linesVis         ; low(the frontier line), CF
+                mov dx,word ptr curLine+2
+                adc dx,0
+                mov si,ax
+                and si,VPOSN-1
+                shl si,2
+                cmp word ptr vTag[si],ax
+                jne @@sdnx
+                cmp word ptr vTag[si+2],dx
+                jne @@sdnx
+                mov ax,word ptr vPos[si]
+                mov dx,word ptr vPos[si+2]
+                mov word ptr curPos,ax
+                mov word ptr curPos+2,dx
+                call SeekSoft           ; in-block: the frontier is 1 parse
+                                        ; past where the last consume ended
+                jmp @@sdnc
+@@sdnx:         ; 3.20: the frontier's slot is aliased. Validate the TOP:
+                ; fresh = curPos = start(top), consume DOWN to the
+                ; frontier (linesVis+1 lines - the same endpoint the fast
+                ; path reaches); stale too = a GoLine walk to the line
+                ; after the frontier (exact, heals the tags below it).
+                mov ax,word ptr curLine
+                mov dx,word ptr curLine+2
+                mov si,ax
+                and si,VPOSN-1
+                shl si,2
+                cmp word ptr vTag[si],ax
+                jne @@sdng
+                cmp word ptr vTag[si+2],dx
+                jne @@sdng
+                mov ax,word ptr vPos[si]
+                mov dx,word ptr vPos[si+2]
+                mov word ptr curPos,ax
+                mov word ptr curPos+2,dx
+                call SeekSoft
+                mov cntMode,1
+                mov bp,linesVis
+                inc bp                  ; consume top..frontier inclusive
+@@sdnl:         call RdLine
                 test al,al
-                jz @@seof               ; 3.00: the frontier hit EOF - the
-                                        ; total is final (see @@seof)
-                INC32 curLine
-                ; grow the discovered total to curLine+LINES_VIS (the
-                ; STDIN growth code: the bottom row of the new view was
-                ; just proven to exist). The pair add keeps it exact
-                ; past 65.535; the compare is the "only grows" max.
+                jz @@sdnz               ; EOF on the way: honest end
+                dec bp
+                jnz @@sdnl
+                mov cntMode,0
+                jmp @@sdni
+@@sdnz:         mov cntMode,0
+                mov eofSeen,1
+                jmp @@s
+@@sdng:         mov ax,word ptr curLine
+                add ax,linesVis
+                mov dx,word ptr curLine+2
+                adc dx,0
+                add ax,1
+                adc dx,0                ; DX:AX = the frontier + 1
+                push cx                 ; PgUp/PgDn count their loop in CX
+                push ax
+                push dx
+                mov cx,ax               ; CX:SI = the walk count (GoLine)
+                mov si,dx
+                call GoLine
+                pop dx                  ; target high
+                pop ax                  ; target low
+                pop cx
+                cmp dx,word ptr totLines+2
+                jb @@sdnok
+                ja @@sdnz2
+                cmp ax,word ptr totLines
+                jbe @@sdnok
+@@sdnz2:        mov eofSeen,1           ; the walk hit EOF short of the
+                jmp @@s                 ; target: no move (AL=0 at @@s)
+@@sdnok:        jmp @@sdni              ; 3.20: the walk proved the frontier:
+                                        ; join the INC + grow + note tail
+@@sdnc:         call CachePos
+                mov cntMode,1           ; 2.02d: consume-only RdLine
+                call RdLine
+                mov cntMode,0
+                test al,al
+                jz @@seof               ; frontier hit EOF
+@@sdni:         INC32 curLine
+                ; 3.19: note the next line's start (curPos now sits on
+                ; curLine+linesVis): the anchor the NEXT Down reads, and
+                ; what DrwDn1's below-line VPSTORE re-records when the
+                ; paint runs. Without this a PgDn's second..23rd ScrDn
+                ; anchored on a slot the painters never wrote (the view
+                ; was not painted between the loop's iterations).
+                ; grow the discovered total to curLine+linesVis
                 GET32 curLine,ax,dx
-                add ax,LINES_VIS
+                add ax,linesVis
                 adc dx,0
                 cmp dx,word ptr totLines+2
                 jb @@fk
@@ -5039,15 +5541,23 @@ ScrDn proc
                 cmp ax,word ptr totLines
                 jbe @@fk
 @@fg1:          SET32 totLines,ax,dx
-@@fk:           mov al,1
+@@fk:           mov ax,word ptr curLine
+                add ax,linesVis         ; low(the below line), CF
+                mov dx,word ptr curLine+2
+                adc dx,0
+                mov bx,ax
+                and bx,VPOSN-1
+                shl bx,2                ; BX = ((curLine+linesVis) mod 64)*4
+                mov word ptr vTag[bx],ax        ; 3.20: the tag first
+                mov word ptr vTag[bx+2],dx      ; (VPSTORE clobbers AX)
+                VPSTORE bx              ; vPos: the new below-line (curPos)
+                mov al,1
                 ret
-@@seof:         mov eofSeen,1           ; 3.14: the frontier read hit the
-                jmp @@s                 ; real EOF: the total is final
-                                        ; (tailEnd, the 3.02c guard, was
-                                        ; never set since 3.04: retired)
+@@seof:         mov eofSeen,1           ; 3.14: real EOF — total is final
+                jmp @@s
         .else
                 GET32 curLine,ax,dx
-                add ax,LINES_VIS
+                add ax,linesVis
                 adc dx,0
                 cmp dx,word ptr totLines+2      ; the new bottom line is ALREADY
                 jb @@have                       ; in the ring (an Up went there
@@ -5060,7 +5570,13 @@ ScrDn proc
                 call RdLine             ; EOF decides (the estimate of 1.05
                 mov wDest,offset lBuf   ; froze the pipe after line one)
                 test al,al
-                jz @@s
+                jz @@seofp              ; 3.18: EOF PROVES the total final -
+                                        ; the file branch sets eofSeen at
+                                        ; @@seof, the pipe never did, so a
+                                        ; drained pipe kept "Line N/M NN%"
+                                        ; instead of 100% at the bottom (the
+                                        ; original bug-5 report) and the
+                                        ; gauge's eofSeen gate never opened
                 inc rIdx                ; line j is slot j mod 46: rIdx
                 .if (rIdx >= RSLOTS)    ; walks the same discipline
                         mov rIdx,0
@@ -5070,7 +5586,7 @@ ScrDn proc
                                         ; bound every advance
                 GET32 curLine,ax,dx      ; totLines estimate: grow to
                                          ; curLine+LINES_VIS (lines known
-                add ax,LINES_VIS                ; to exist so far) - the pair add
+                add ax,linesVis                ; to exist so far) - the pair add
                 adc dx,0                        ; keeps it exact past 65.535
                 cmp dx,word ptr totLines+2
                 jb @@sk                         ; only grows: the 32-bit
@@ -5083,6 +5599,10 @@ ScrDn proc
 @@have:         INC32 curLine
                 mov al,1
                 ret
+@@seofp:        mov eofSeen,1           ; 3.18: totLines is exact here (the
+                                        ; growth above tracked every proven
+                                        ; line) - mark it final and stop
+                jmp @@s
         .endif
 @@s:    xor al,al               ; bottom/no line: AL=0 (entry AL was
         ret                     ; clobbered - don't leak it)
@@ -5108,20 +5628,45 @@ DrwUp1 proc
                 ret
         .endif
         push es
+        ; 3.22 FIX (same class as Init's save): the row count is
+        ; computed BEFORE DS switches to the video segment. The 3.17
+        ; edit read "mov ax,linesVis" AFTER "mov ds,vSeg" - the fetch
+        ; rode DS=B800 (VIDEO RAM): the emulator's clean page returned
+        ; 0 -> dec -> 0FFFFh -> a huge count whose slide still covered
+        ; the visible rows (masked again), real DOS returned leftover
+        ; video junk -> a PARTIAL slide - rows left unslid, "Up y Down
+        ; dibujan mal" in real DOS. The product parks in BX for the
+        ; SI/DI/count setup after the DS switch (BX is dead here: both
+        ; callers and both proc bodies reload it after the scroll).
+        mov ax,linesVis
+        dec ax
+        mov cx,160
+        mul cx                          ; AX = (linesVis-1)*160
+        mov bx,ax
         mov ax,vSeg
         mov es,ax
         push ds
         mov ds,ax                       ; DS=ES=video for the scroll
-        std                             ; rows 1..22 -> 2..23 (overlap!)
+        std                             ; content rows slide down (overlap!)
         if USE386
-        mov si,160+(LINES_VIS-1)*160-4  ; last dword of rows 1..22
-        mov di,320+(LINES_VIS-1)*160-4
-        mov ecx,(LINES_VIS-1)*160/4
+        mov si,160
+        add si,bx
+        sub si,4
+        mov di,320
+        add di,bx
+        sub di,4
+        movzx ecx,bx
+        shr ecx,2
         rep movsd
         else
-        mov si,160+(LINES_VIS-1)*160-2  ; last word of rows 1..22
-        mov di,320+(LINES_VIS-1)*160-2
-        mov cx,(LINES_VIS-1)*160/2
+        mov si,160
+        add si,bx
+        sub si,2                        ; 8086-only; SMARTPP→dec/dec on -0
+        mov di,320                      ; 386 build does not assemble this branch
+        add di,bx
+        sub di,2
+        mov cx,bx
+        shr cx,1
         rep movsw
         endif
         cld
@@ -5129,12 +5674,16 @@ DrwUp1 proc
         ; fetch the new top line: RdLine advances curPos, so save it
         .if (isFile)
                 SAVEPOS savPos
-                mov bx,word ptr curLine
+                mov ax,word ptr curLine
+                mov dx,word ptr curLine+2
+                mov bx,ax
                 and bx,VPOSN-1
-                shl bx,2                       ; BX = (curLine and 31)*4: vPos
+                shl bx,2                       ; BX = (curLine mod 64)*4: vPos
                                                ; entry (fix 64: no [DX] on 8086;
                                                ; 2.10 (243): the low word holds
                                                ; line mod 32 for ANY 32-bit line)
+                mov word ptr vTag[bx],ax       ; 3.20: the tag first
+                mov word ptr vTag[bx+2],dx
                 VPSTORE bx
                 ; fix 183's register compare, done RIGHT (2.10, fix 244):
                 ; the 2.02 "ax==curLine+1" compared vcTop against the
@@ -5203,20 +5752,32 @@ DrwDn1 proc
                 ret
         .endif
         push es
+        ; 3.22 FIX (same class as Init's save): see DrwUp1 - the row
+        ; count is computed BEFORE DS switches to the video segment
+        ; (the 3.17 edit fetched linesVis through DS=B800, VIDEO RAM:
+        ; zeros in the emulator masked it, real DOS junk made the
+        ; slide partial). The product parks in BX.
+        mov ax,linesVis
+        dec ax
+        mov cx,160
+        mul cx                          ; AX = (linesVis-1)*160
+        mov bx,ax
         mov ax,vSeg
         mov es,ax
         push ds
         mov ds,ax                       ; DS=ES=video for the scroll
-        cld                             ; rows 2..23 -> 1..22 (si > di)
+        cld                             ; content rows slide up
         if USE386
-        mov si,320                      ; full rows from col 0: borders copy
-        mov di,160                      ; onto themselves; DrwBar repaints
-        mov ecx,(LINES_VIS-1)*160/4     ; column 78
+        mov si,320
+        mov di,160
+        movzx ecx,bx
+        shr ecx,2
         rep movsd
         else
         mov si,320
         mov di,160
-        mov cx,(LINES_VIS-1)*160/2
+        mov cx,bx
+        shr cx,1
         rep movsw
         endif
         pop ds
@@ -5240,47 +5801,118 @@ DrwDn1 proc
                         ; the old top (line curLine-1) just left: slots
                         ; are line mod 23 and 22 = -1 (mod 23)
                         mov ax,word ptr curLine
-                        add ax,LINES_VIS-1
-                        and ax,VPOSN-1
-                        shl ax,2                ; vPos: bottom line (64; the
-                                                ; low word is exact - line
-                                                ; mod 32, fix 243)
-                        mov si,ax               ; SI indexes (no [DX] on
-                        mov ax,word ptr vPos[si] ; 8086, fix 64)
+                        add ax,linesVis
+                        mov dx,word ptr curLine+2
+                        adc dx,0
+                        sub ax,1
+                        sbb dx,0                ; DX:AX = curLine+linesVis-1
+                        mov si,ax
+                        and si,VPOSN-1
+                        shl si,2                ; vPos: bottom line (64)
+                        cmp word ptr vTag[si],ax        ; 3.20: VALIDATE -
+                        jne @@dn1x              ; walks alias the ring 64
+                        cmp word ptr vTag[si+2],dx      ; lines apart
+                        jne @@dn1x
+                        mov ax,word ptr vPos[si]
                         mov word ptr curPos,ax
                         mov ax,word ptr vPos[si+2]
                         mov word ptr curPos+2,ax
                         call SeekSoft           ; usually inside the block
-                        SLOTPTR bx,offset vCache,vSlot   ; slot*256
-                        mov wDest,bx           ; parse into the freed slot
+                        jmp @@dn1p
+@@dn1x:                 jmp @@cold              ; 3.20: stale slot: the cold
+                                                ; fill (re-anchored, below)
+@@dn1p:                 ; 3.18 FIX: the parse slot is the BOTTOM LINE's
+                        ; canonical slot, (curLine+linesVis-1) mod ringN -
+                        ; NOT vSlot (the old top's slot). With the 3.17
+                        ; ring at the compile-time LINES_VIS (48) the two
+                        ; agree only when linesVis == 48: at 80x25
+                        ; (linesVis 23, ring 48) the FIFO slot broke the
+                        ; "line mod 48" discipline - RingPaint then read
+                        ; the view from the wrong slots (rows shifted a
+                        ; page, or blank) after every hot Down, and the
+                        ; cache drifted further with each one. ringN >=
+                        ; linesVis at every height, so the canonical slot
+                        ; is always inside the ring.
+                        mov bx,ringN
+                        MOD32 curLine           ; DX = curLine mod ringN:
+                        mov vSlot,dl            ; the TOP's slot (the
+                                                ; contract DrwUp1's "dec
+                                                ; vSlot" rides)
+                        mov al,dl
+                        add al,byte ptr linesVis
+                        dec al                  ; + linesVis - 1: the bottom
+                                                ; line (al < ringN+linesVis
+                                                ; <= 96, no byte overflow)
+                        cmp al,byte ptr ringN
+                        jb @F
+                        sub al,byte ptr ringN   ; one subtraction suffices
+                        @@:
+                        SLOTPTR bx,offset vCache,al      ; slot*256
+                        mov wDest,bx           ; parse into its OWN slot
                         call RdLine
                         mov si,bx
                         ; the line below the new view (the next Down's
                         ; hot read) starts where RdLine stopped (64)
                         mov ax,word ptr curLine
-                        add ax,LINES_VIS
-                        and ax,VPOSN-1
-                        shl ax,2
-                        mov di,ax               ; DI indexes: SI already
+                        add ax,linesVis
+                        mov dx,word ptr curLine+2
+                        adc dx,0
+                        mov di,ax
+                        and di,VPOSN-1
+                        shl di,2                ; DI = the slot*4 (AX keeps
+                                                ; the full low word for the
+                                                ; tag - VPSTORE clobbers it)
+                        mov word ptr vTag[di],ax        ; 3.20: tag first
+                        mov word ptr vTag[di+2],dx
                         VPSTORE di              ; holds the paint slot
                         CPY32 vcTop,curLine    ; the cache slid down one
-                        inc vSlot
-                        .if (vSlot >= LINES_VIS)
-                                mov vSlot,0
-                        .endif
+                                                ; (vSlot = curLine mod ringN
+                                                ; is already current: set
+                                                ; from the MOD32 above)
                 .else
 @@cold:                 ; cold: rebuild the cache for this view (fix 63)
-                        mov bx,LINES_VIS
-                        MOD32 curLine           ; 2.10 (245): vSlot = curLine
-                        mov vSlot,dl            ; mod 23, the 32-bit remainder
+                        ; 3.20: the fill parses from curPos - it MUST be
+                        ; the TOP's start. 3.19's ScrDn leaves the reader
+                        ; on the line BELOW the view, and a walk can have
+                        ; aliased the top's slot: validate vPos[curLine],
+                        ; both stale: a GoLine walk (exact, heals tags)
+                        mov ax,word ptr curLine
+                        mov dx,word ptr curLine+2
+                        mov si,ax
+                        and si,VPOSN-1
+                        shl si,2
+                        cmp word ptr vTag[si],ax
+                        jne @@dn1g
+                        cmp word ptr vTag[si+2],dx
+                        jne @@dn1g
+                        mov ax,word ptr vPos[si]
+                        mov word ptr curPos,ax
+                        mov dx,word ptr vPos[si+2]
+                        mov word ptr curPos+2,dx
+                        jmp @@dn1a
+@@dn1g:                 push cx                 ; CX can be the PgDn loop's
+                        GET32 curLine,cx,si
+                        call GoLine
+                        pop cx
+@@dn1a:                 mov bx,ringN            ; 3.17 FIX: mod ringN (the
+                        MOD32 curLine           ; ring is LINES_VIS slots,
+                        mov vSlot,dl            ; see Init)
                         SLOTPTR bx,offset vCache,dl  ; slot*256 (AH/DL;
                                         ; fix 78: AL was the quotient)
                         mov ax,word ptr curLine
                         and ax,VPOSN-1
                         shl ax,2                ; vPos: row 0 (64)
                         mov di,ax               ; DI indexes (no [DX] on
-                        mov cx,LINES_VIS        ; 8086, fix 64)
+                        mov cx,linesVis        ; 8086, fix 64)
 @@fl:           mov wDest,bx           ; parse row i straight into slot
+                        mov ax,cx               ; 3.21: tag the note - the
+                        neg ax                  ; row's absolute line is
+                        add ax,linesVis         ; curLine + (linesVis-CX):
+                        add ax,word ptr curLine ; CX counts the rows left
+                        mov dx,word ptr curLine+2
+                        adc dx,0
+                        mov word ptr vTag[di],ax
+                        mov word ptr vTag[di+2],dx
                         VPSTORE di              ; vPos: row i's start (64)
                         call RdLine
                         add bx,SLOTSZ
@@ -5300,14 +5932,14 @@ DrwDn1 proc
                         mov al,vSlot           ; SMART's 8086 MOVZX
                         xor ah,ah              ; emulation, inline (89)
                         endif                  ; AX = vSlot: the bottom
-                        add ax,LINES_VIS-1     ; row's slot is vSlot+22,
-                                                ; mod 23 (sizes stay legal)
-                        .if (ax >= LINES_VIS)
-                                sub ax,LINES_VIS
+                        add ax,linesVis        ; vSlot + linesVis
+                        dec ax                 ; -1 → bottom slot index
+                        .if (ax >= ringN)              ; 3.17 FIX: mod ringN
+                                sub ax,ringN
                         .endif
                         SLOTPTR si,offset vCache,al      ; slot*256 (AH/AL)
                         mov ax,word ptr curLine         ; vPos: the line below
-                        add ax,LINES_VIS        ; the view (next Down 64)
+                        add ax,linesVis        ; the view (next Down 64)
                         and ax,VPOSN-1
                         shl ax,2
                         mov di,ax               ; DI indexes (fix 64)
@@ -5329,13 +5961,25 @@ DrwDn1 proc
                 ; 65.513 and put the bottom row in the WRONG ring slot
                 ; on pipes that long - the pair add + MODPAIR32 is exact
                 GET32 curLine,ax,dx
-                add ax,LINES_VIS-1
-                adc dx,0                ; DX:AX = curLine+22 (32-bit)
+                add ax,linesVis
+                adc dx,0
+                sub ax,1
+                sbb dx,0                ; DX:AX = curLine + linesVis - 1
                 mov bx,RSLOTS
                 MODPAIR32               ; DX = (curLine+22) mod 46
                 SLOTPTR si,offset vCache,dl      ; slot*256 (AH/DL trick)
         .endif
-        mov di,LINES_VIS*160+2          ; draw on the bottom row (fix 38)
+        ; 3.17: bottom content row = linesVis * 160 + 2
+        mov ax,linesVis
+        mov cx,160
+        mul cx
+        if USE386
+        add ax,2                        ; 386: shorter when flags dead (P480)
+        else
+        inc ax
+        inc ax                          ; 8086: faster than add ax,2 (P496)
+        endif
+        mov di,ax
         call WrCntRow
         call DrwBar
         call DrwSt
@@ -5515,10 +6159,20 @@ GoLine proc
         call SeekSoft
         GET32 curLine,cx,si              ; CX:SI = the walk count (32-bit)
         mov cntMode,1                   ; consume-only walk: End and the
+        xor di,di                       ; 3.19: DI:BP = the absolute line
+        xor bp,bp                       ; number being parsed (notes)
         .while (cx || si)               ; scrollbar jump ~2x faster on
                 call CachePos           ; big files (fix 76: the text is
-                call RdLine             ; not needed, only the line
+                mov bx,di               ; 3.20 FIX: the slot index is DI
+                and bx,VPOSN-1          ; mod 64 (DI:BP's LOW word; 3.19
+                shl bx,2                ; indexed BP, the high word).
+                VPSTORE bx              ; 3.19: vPos: line DI:BP's start
+                mov word ptr vTag[bx],di   ; 3.20: the tag = the line
+                mov word ptr vTag[bx+2],bp
+                call RdLine             ; (DI/BP ride RdLine's uses list)
                 .break .if (!al)        ; starts - the store scanner is
+                add di,1                ; 3.19: the note counter advances
+                adc bp,0                ; with the walk
                 sub cx,1                ; twice the cost of this one).
                 sbb si,0                ; CX AND SI survive both calls
                                         ; (101: RdLine saves its uses set
@@ -5562,6 +6216,16 @@ WalkMax proc
         mov escHit,0
         xor di,di                       ; DI:BP = lines proven so far
         xor bp,bp
+        ; 3.19: vPos notes are only valid with ABSOLUTE line numbers.
+        ; Goto (and End's wrap path) start at BOF with DI:BP = the true
+        ; line number; End's near-EOF tail walk numbers lines from the
+        ; seek point - its notes would index vPos with WRONG line
+        ; numbers, so it notes nothing (the End handler records the
+        ; landing top and the line above from the ring instead).
+        mov wNote,0
+        .if (!word ptr curPos && !word ptr curPos+2)
+                mov wNote,1             ; BOF start: DI:BP is absolute
+        .endif
 @@wl:   mov ax,di                       ; the limit reached?
         mov dx,bp
         sub ax,si
@@ -5582,6 +6246,14 @@ WalkMax proc
         jmp @@eof
 @@noesc:
         call CachePos                   ; record the start of line T
+        .if (wNote)
+                mov bx,di               ; 3.20 FIX: (DI:BP) mod 64 = DI mod
+                and bx,VPOSN-1          ; 64 (65536 = 1024*64): DI is the
+                shl bx,2                ; LOW word - 3.19 indexed BP (the
+                VPSTORE bx              ; high word, 0 below 64K lines)
+                mov word ptr vTag[bx],di   ; 3.20: the tag = the line
+                mov word ptr vTag[bx+2],bp
+        .endif
         call RdLine
         test al,al
         jz @@eof
@@ -5665,7 +6337,14 @@ CFEND   macro
         cmp cCnt,CACHE_SZ
         jae cfe1
         inc cCnt
-cfe1:
+cfe1:                                   ; 3.19: vPos: line DI:BP (the line
+        mov bx,di                       ; whose start is AX:DX). 3.20 FIX:
+        and bx,VPOSN-1                  ; the slot index is DI mod 64 - DI
+        shl bx,2                        ; is the LOW word (BP the high);
+        mov word ptr vPos[bx],ax        ; 3.19's BP put every note in
+        mov word ptr vPos[bx+2],dx      ; slot 0 below 64K lines
+        mov word ptr vTag[bx],di        ; 3.20: the tag = the exact line
+        mov word ptr vTag[bx+2],bp
         pop dx
         pop bx
         endm
@@ -5749,7 +6428,13 @@ CountFull proc
         cmp cCnt,CACHE_SZ
         jae @@cf0
         inc cCnt
-@@cf0:
+@@cf0:  mov bx,di                       ; 3.19: vPos: the first scanned
+        and bx,VPOSN-1                  ; line's start (DI:BP = cfLines
+        shl bx,2                        ; or 0 - absolute either way;
+        mov word ptr vPos[bx],ax        ; AX/DX still hold curPos). 3.20
+        mov word ptr vPos[bx+2],dx      ; FIX: index DI (the LOW word) +
+        mov word ptr vTag[bx],di        ; the exact-line tag
+        mov word ptr vTag[bx+2],bp
         ; --- refill: bBase advances by the consumed block (the DOS
         ; pointer is at bBase+bLen, fix 42) and curPos = bBase is
         ; materialized for ShowProg and for the exits (fix 37) ---
@@ -6722,7 +7407,13 @@ DrwClr proc uses ax cx di
         mov es,vSeg
         mov di,160
         mov ax,A_CONT or ' '
-        mov cx,LINES_VIS*160
+        ; 3.17: runtime height (linesVis is a variable, not a constant)
+        mov cx,linesVis
+        push ax
+        mov ax,160
+        mul cx                          ; AX = linesVis*160
+        mov cx,ax
+        pop ax
         BLKFIL
         ret
 DrwClr endp
@@ -6734,7 +7425,7 @@ DrwClr endp
 ;------------------------------------------------------------------------------
 DrwFrm proc uses ax cx di
         mov es,vSeg
-        mov cx,LINES_VIS
+        mov cx,linesVis
         mov di,160
         mov ax,A_CONT or 0BAh
         .repeat                         ; one pass, painted at Init (72)
@@ -6773,26 +7464,39 @@ DrwCnt proc uses ax bx cx dx si di bp
         .endif
 @@scan: mov es,vSeg
         SAVEPOS savPos
-        call SeekSoft                   ; inside the block: no DOS
-        mov bx,LINES_VIS                ; vSlot = curLine mod 23: line
+        ; 3.20: self-heal the anchor: the fill parses from curPos - if
+        ; vPos[curLine] is tagged fresh it IS the top's start, so trust
+        ; it over the caller's curPos (a stale tag = trust the caller:
+        ; every caller is verified to leave curPos on the top)
+        mov ax,word ptr curLine
+        mov dx,word ptr curLine+2
+        mov si,ax
+        and si,VPOSN-1
+        shl si,2
+        cmp word ptr vTag[si],ax
+        jne @@cwarm
+        cmp word ptr vTag[si+2],dx
+        jne @@cwarm
+        mov ax,word ptr vPos[si]
+        mov word ptr curPos,ax
+        mov dx,word ptr vPos[si+2]
+        mov word ptr curPos+2,dx
+@@cwarm:
+        call SeekSoft                   ; caller must leave curPos on the
+                                        ; top line (PgDn re-anchors; End/
+                                        ; Goto/Home already set curPos)
+        mov bx,ringN                    ; 3.17 FIX: vSlot = curLine mod ringN
         MOD32 curLine                   ; curLine+i lands in slot vSlot+i
         mov vSlot,dl                    ; (the ring discipline, fix 63;
                                         ; 2.10 (245): the 32-bit remainder)
-        SLOTPTR bx,offset vCache,dl     ; 2.13 (257): NOT dead - BX enters
-                                        ; MOD32 as the DIVISOR (mov
-                                        ; bx,LINES_VIS) and neither DIV
-                                        ; form writes it back: without
-                                        ; this reload wDest walked 23,
-                                        ; 279, 535 .. over the PSP and
-                                        ; the code image and the first
-                                        ; cold repaint (PgDn) hung the
-                                        ; machine (the 2.12 sweep)
+        SLOTPTR bx,offset vCache,dl     ; reload BX after MOD32 (divisor)
+                                        ; so wDest walks the view slots
         mov ax,word ptr curLine
         and ax,VPOSN-1
         shl ax,2                        ; AX = (curLine and 31)*4 (243: the
         mov dx,ax                       ; low word holds line mod 32)
         mov di,160+2                    ; row 1, column 1
-        mov cx,LINES_VIS
+        mov cx,linesVis
         mov rowCnt,0                    ; 3.00 (269): count the PROVEN
         .repeat                         ; lines - totLines grows below
                 mov bp,di               ; BP = content start of this row
@@ -6800,7 +7504,18 @@ DrwCnt proc uses ax bx cx dx si di bp
                 mov wDest,bx           ; parse row i straight into its
                                         ; cache slot: no copy pass (63)
                 mov si,dx               ; SI indexes the entry (no [DX]
+                                        ; on 8086, fix 64) - and parks the
+                                        ; cursor while DX computes the tag
+                mov ax,cx
+                neg ax
+                add ax,linesVis         ; AX = rows done (CX = lines left)
+                add ax,word ptr curLine ; low(row line), CF = carry
+                mov dx,word ptr curLine+2
+                adc dx,0                ; DX = high(row line)
+                mov word ptr vTag[si],ax        ; 3.20: the tag = the line
+                mov word ptr vTag[si+2],dx
                 VPSTORE si              ; on 8086, fix 64): row i's start
+                mov dx,si               ; 3.20: the cursor back into DX
                 call RdLine             ; keeps DI on the row start (uses)
                 test al,al
                 jz @@e
@@ -6849,6 +7564,12 @@ DrwCnt proc uses ax bx cx dx si di bp
         ; vPos entry of the line AFTER the bottom row (the next Down's
         ; fast path): curPos is on it now, DX already points there (64)
         mov si,dx                       ; SI indexes (no [DX] on 8086)
+        mov ax,word ptr curLine
+        add ax,linesVis                 ; low(the below line), CF
+        mov cx,word ptr curLine+2       ; CX free: the paint loop ended
+        adc cx,0
+        mov word ptr vTag[si],ax        ; 3.20: the tag = the line
+        mov word ptr vTag[si+2],cx
         VPSTORE si                      ; vPos: the line below the view
         CPY32 vcTop,curLine             ; the cache now holds this view
         mov vcValid,1
@@ -6870,7 +7591,7 @@ DrwCnt endp
 ;------------------------------------------------------------------------------
 DrwBar proc uses ax bx cx di
         mov es,vSeg
-        mov cx,LINES_VIS
+        mov cx,linesVis
         mov di,160+156
         mov ax,A_SCRL or 0B0h
         .repeat                         ; the rail: one pass per frame (72)
@@ -6894,7 +7615,7 @@ DrwBar proc uses ax bx cx di
         jz @@d                          ; empty: no thumb at all
 @@tot:  test dx,dx                        ; 2.10 (243): the pair compare
         jnz @@bar                       ; keeps the "whole file on screen"
-        cmp ax,LINES_VIS        ; unsigned: whole file on screen?
+        cmp ax,linesVis         ; unsigned: whole file on screen?
         ja @@bar
         ; A short total is a full thumb only when it is FINAL - hex's
         ; HEXROWS is exact from fileSize, and a short STDIN ring keeps
@@ -6917,15 +7638,16 @@ DrwBar proc uses ax bx cx di
         mov ax,A_THMB or 0DBh
         mov es:[di],ax
         jmp @@d
-@@bar:  sub ax,LINES_VIS        ; DX:AX = total - 23 (>= 1 here)
+@@bar:  sub ax,linesVis        ; DX:AX = total - 23 (>= 1 here)
         sbb dx,0
         if USE386
         push dx                         ; 3.09: EBX = DX:AX - the high word goes down FIRST
         push ax                         ; (x86 pops the LAST push as the low word)
         pop ebx
         mov eax,dword ptr curLine
-        mov ecx,22
-        mul ecx                 ; EDX:EAX = curLine*22 UNSIGNED (the full
+        movzx ecx,word ptr linesVis
+        dec ecx                 ; linesVis-1 (was hardcoded 22)
+        mul ecx                 ; EDX:EAX = curLine*(linesVis-1) UNSIGNED
                                 ; 64-bit product; MUL, not IMUL - a
                                 ; curLine >= 2^31 is negative SIGNED and
                                 ; the one-op IMUL would produce the
@@ -6934,14 +7656,15 @@ DrwBar proc uses ax bx cx di
         div ebx                 ; <= 22 fits EAX exactly, fix 247)
         else
         NRM32                   ; SI = the shift, AX = travel >> SI
-        push ax                 ; the normalized divisor on the STACK -
-        GET32 curLine,ax,dx              ; not in BX: FastMul 22 owns BX on the
-                                         ; 8086 (the 2.02a lesson)
-        SHRBY                   ; AX = curLine >> SI (247: same shift
-        FastMul 22              ; as the divisor, +-1 cell display)
+        push ax                 ; the normalized divisor on the STACK
+        GET32 curLine,ax,dx
+        SHRBY                   ; AX = curLine >> SI
+        mov bx,linesVis
+        dec bx                  ; linesVis-1
+        mul bx                  ; DX:AX = (curLine>>si) * (linesVis-1)
         pop bx                  ; BX = the normalized divisor
-        div bx                  ; AX = thumb row (0..22; no #DE: the
-        endif                   ; high half < the divisor, proven)
+        div bx                  ; AX = thumb row (0..linesVis-1)
+        endif
         ; DI = AX*160 without MUL: (AX<<7)+(AX<<5)  (fix 13)
         mov di,ax
         shl di,5                        ; *32
@@ -6952,7 +7675,7 @@ DrwBar proc uses ax bx cx di
         mov ax,A_THMB or 0DBh
         mov es:[di],ax
         jmp @@d
-@@f:    mov cx,LINES_VIS                ; file fits the window: full thumb
+@@f:    mov cx,linesVis                ; file fits the window: full thumb
         mov di,160+156
         mov ax,A_THMB or 0DBh
         .repeat
@@ -7009,13 +7732,16 @@ DrwSt proc uses ax bx cx dx si di
                 call U2A32
                 mov ax,'  '
                 stosw
-                ; percentage = curLine*100 / hexRows
+                ; percentage = curLine*100 / hexRows. 3.18: the divisor
+                ; is the DX:AX this path passes (hexRows) - the 3.17 block
+                ; loaded totLines instead and the hex percent used the
+                ; TEXT line count. The bottom->100 rule is text-only.
                 HEXROWS                 ; DX:AX = hex rows (2.10/246)
                 test ax,ax
-                jnz @@pct               ; empty file: no percent
+                jnz @@pcalx             ; empty file: no percent
                 test dx,dx
                 jz @@np
-                jmp @@pct               ; 3.09: same DX:AX divisor, same block as the text path
+                jmp @@pcalx
         .endif
         mov di,offset stBuf
         mov si,offset sLn
@@ -7037,7 +7763,7 @@ DrwSt proc uses ax bx cx dx si di
                 jnz @@shv
                 .if (!isFile)           ; STDIN: running estimate
                         GET32 curLine,ax,dx
-                        add ax,LINES_VIS
+                        add ax,linesVis
                         adc dx,0
                 .endif
 @@shv:          call U2A32
@@ -7049,26 +7775,55 @@ DrwSt proc uses ax bx cx dx si di
         .endif
         GET32 totLines,ax,dx
         test ax,ax
-        jnz @@pct
+        jnz @@pbt
         test dx,dx
         jz @@np                 ; no lines: no percent
-@@pct:  if USE386
-        push dx                         ; 3.09: EBX = DX:AX - the high word goes down FIRST
-        push ax                         ; (x86 pops the LAST push as the low word)
-        pop ebx
+@@pbt:  ; 3.18: the bottom->100 rule runs ONLY when the total is FINAL
+        ; (eofSeen). While a pipe loads, totLines is the DISCOVERED-so-far
+        ; frontier - the view bottom always touches it, so the 3.17 rule
+        ; pinned the gauge at 100% for the whole load ("la barra de
+        ; progreso siempre se queda en 100 cuando carga"). With the total
+        ; final the rule is the 3.17 fix: the last page of the file shows
+        ; 100% instead of the top-line percentage. Loading a pipe falls
+        ; through to the plain curLine*100/totLines gauge.
+        .if (eofSeen)
+                GET32 curLine,ax,dx
+                add ax,linesVis
+                adc dx,0
+                cmp dx,word ptr totLines+2
+                ja @@p100
+                jb @@pb1
+                cmp ax,word ptr totLines
+                jae @@p100
+@@pb1:  .endif
+        GET32 totLines,ax,dx    ; the divisor pair again (the test above
+                                ; clobbered AX/DX; 247's block needs the
+                                ; divisor in DX:AX at @@pcalx)
+        ; fall through: DX:AX = the divisor (totLines text / hexRows hex)
+@@pcalx:
+        if USE386
+        push dx
+        push ax
+        pop ebx                 ; EBX = the divisor (247's push/pop keeps it
+                                ; clear of FastMul's BX clobber)
         mov eax,dword ptr curLine
         mov ecx,100
-        mul ecx                 ; EDX:EAX = curLine*100 unsigned (247)
-        div ebx                 ; EAX = percent (<= 100: no #DE)
+        mul ecx                 ; EDX:EAX = curLine*100
+        div ebx                 ; EAX = percent (quotient fits: the divisor
+                                ; is >= curLine, so EDX of the product is
+                                ; < EBX - no #DE)
         else
-        NRM32                   ; SI = the shift, AX = totLines >> SI
+        NRM32
         push ax
         GET32 curLine,ax,dx
         SHRBY
         FastMul 100
         pop bx
-        div bx
+        div bx                  ; AX = percent, <= 100 (divisor >= curLine)
         endif
+        jmp @@pout
+@@p100: mov ax,100
+@@pout:
         call U2A
         mov al,'%'
         stosb
@@ -7095,32 +7850,25 @@ DrwSt endp
 ;------------------------------------------------------------------------------
 PaintStat proc uses ax cx di si
         mov es,vSeg
-        mov di,24*160
+        ; 3.17: status row = linesVis + 1
+        mov ax,linesVis
+        inc ax
+        mov cx,160
+        mul cx                          ; AX = status_row * 160
+        mov di,ax
+        push di                         ; save start of status row
         mov ax,A_STAT or ' '
-        stosw                   ; column 0: 1.03 cleared the whole row, the
-        mov si,offset stBuf     ; pad below only reaches what follows the
-        mov di,24*160+2         ; text - write the corner explicitly (38)
+        stosw                           ; column 0
+        mov si,offset stBuf
         mov ah,ATTR_STAT
         call WrTxt
-        ; 3.07b: PaintStat REVERTED to 3.06 (single rep stosw pad to col 80)
-        ; because the 3.07 two-region split (skip the bar cols 58..77 +
-        ; paint the rail on the first paint) was the prime suspect in the
-        ; startup hang ("Loading" + blank blue screen) the user hit. My
-        ; logical review found no defect in it (no loop, no OOB write, DF=0
-        ; at startup, 8086-clean, ES=vSeg unchanged, registers caller-
-        ; saved preserved, COM size +9 bytes well inside the 6267-byte
-        ; 64K headroom), but I could NOT reproduce locally: the 32-bit ASMC
-        ; binary SIGSYS-crashes in this sandbox and asmc64 cannot emit a
-        ; 16-bit .model tiny COM. Reverting isolates PaintStat empirically.
-        ; The frontier-resume feature (cfPos/cfLines/cfValid + End-handler
-        ; resume + CountFull/@@cabort/@@cfin saves) STAYS - none of it runs
-        ; at startup (End is interactive, the variables are zeroed by Init's
-        ; zStart..zEnd rep stosb and only written by an End-CountFull pass).
-        ; The bar-blink fix is deferred to 3.08 once the hang is isolated.
+        ; pad remainder of the 80-column status row
+        pop bx                          ; BX = start of status row
+        add bx,160                      ; end of status row
+        mov cx,bx
+        sub cx,di                       ; bytes left
+        shr cx,1                        ; words
         mov ax,A_STAT or ' '
-        mov cx,25*160
-        sub cx,di               ; rest of the row in bytes (even)
-        shr cx,1
         rep stosw
         ret
 PaintStat endp
@@ -7253,8 +8001,16 @@ Done proc
                 mov es,vSeg
                 mov si,offset svScr
                 xor di,di
-                mov cx,4000
-                BLKCP                   ; original screen back (fix 36)
+                if USE386
+                movzx ax,byte ptr scrRows
+                else
+                xor ax,ax
+                mov al,scrRows
+                endif
+                mov cx,160
+                mul cx
+                mov cx,ax
+                BLKCP                   ; original screen back (full height)
         .endif
         mov ah,1
         mov cx,svShape
@@ -7448,6 +8204,14 @@ PopAsk proc uses bx dx si di bp
         AdvRow di
         mov ah,ATTR_POP
         BoxBot
+        ; 3.21: the caret for the input row: show it (Init left the
+        ; cursor hidden) and park it at the end of the (still empty)
+        ; text - AskPaint repaints the empty row identically AND sets
+        ; the position; every keystroke and backspace re-parks it
+        mov ah,1
+        mov cx,0607h                    ; the classic underline shape
+        int 10h                         ; show the cursor
+        call AskPaint
 @@in:   call ReadKey
         .if (al==0Dh)                   ; 2.02g (fix 237): one .if chain -
                 jmp @@done              ; the same compares in the same
@@ -7475,7 +8239,11 @@ PopAsk proc uses bx dx si di bp
                 call AskPaint
         .endif
         jmp @@in
-@@done: mov cx,word ptr askCnt
+@@done: mov ah,1
+        mov cx,2000h                    ; 3.21: the prompt is over - hide
+        int 10h                         ; the caret again (Done restores
+                                        ; the user's own shape at exit)
+        mov cx,word ptr askCnt
         mov bx,word ptr askBuf
         add bx,cx
         mov byte ptr [bx],0
@@ -7562,6 +8330,20 @@ AskPaint proc uses ax bx cx dx si di
         sub cx,dx                       ; the rest of the 40-cell field
         mov al,' '
         rep stosw
+        ; 3.21: park the cursor at the end of the typed text (the caret
+        ; the user asked for): row popRow+2 (the input row), column
+        ; popCol+1+askCnt - past the left border plus the typed chars
+        mov dh,byte ptr popRow
+        inc dh
+        inc dh                          ; DH = the input row
+        mov dl,byte ptr popCol
+        inc dl                          ; DL = past the left border
+        mov al,byte ptr askCnt
+        add dl,al                       ; DL = the first free cell (<= 51:
+                                        ; popCol = 19, askMax <= 31)
+        xor bh,bh                       ; the page the app draws on
+        mov ah,2
+        int 10h                         ; set the cursor position
         ret
 AskPaint endp
 
@@ -7947,6 +8729,40 @@ DoSearch proc uses bx cx dx si di bp
         mov bp,dx                     ; captured BEFORE SeekSoft clobbers AX/DX
         .if (srBack)
                 CLR32 curPos             ; back: from BOF
+        .else
+                ; 3.18 FIX (the "search loses the window" report): curPos
+                ; is the READER's position, NOT the view's top line. It
+                ; sits one page BELOW the top after LoadFirst and after
+                ; every Down (it is the next uncounted line there). The
+                ; old scan trusted it: it started linesVis lines below
+                ; the view, missed every match on screen (text visible in
+                ; the window came back "not found" when it had no later
+                ; copy) and numbered the hit curLine+1+n - the status
+                ; then disagreed with the view by a full page and the
+                ; next Up/Down/PgDn rebuilt the view from the wrong base.
+                ; vPos[curLine mod VPOSN] is the top line's true start:
+                ; every painter (LoadFirst, DrwCnt's cold fill, DrwUp1,
+                ; DrwDn1) stores row 0 of the view there. Hex mode keeps
+                ; the old anchor (HexDraw does not maintain vPos).
+                .if (!hexMode)
+                        mov bx,word ptr curLine
+                        mov ax,bx
+                        mov dx,word ptr curLine+2
+                        and bx,VPOSN-1
+                        shl bx,2                ; BX = (curLine mod 64)*4
+                        cmp word ptr vTag[bx],ax        ; 3.20: VALIDATE -
+                        jne @@srwlk     ; a walk-aliased slot would start
+                        cmp word ptr vTag[bx+2],dx      ; the scan at a
+                        jne @@srwlk     ; FOREIGN line (misses + miscounts)
+                        mov ax,word ptr vPos[bx]
+                        mov dx,word ptr vPos[bx+2]
+                        mov word ptr curPos,ax
+                        mov word ptr curPos+2,dx
+                        jmp @@srok
+@@srwlk:                ; 3.20: stale: GoLine re-derives the top exactly
+                        GET32 curLine,cx,si
+                        call GoLine
+@@srok:         .endif
         .endif
         call SeekSoft                 ; anchor the reader at curPos
         .if (!srBack)
@@ -7968,6 +8784,12 @@ DoSearch proc uses bx cx dx si di bp
         EatEsc
 @@cont: CPY32 srTmp,curPos               ; 3.09: this line's start, noted
                                          ; before the read advances curPos
+        mov bx,di                       ; 3.20 FIX: the slot index is DI
+        and bx,VPOSN-1                  ; mod 64 (the pair's LOW word;
+        shl bx,2                        ; 3.19 indexed BP, the high).
+        VPSTORE bx                      ; 3.19: vPos: line DI:BP's start
+        mov word ptr vTag[bx],di        ; 3.20: the tag = the exact line
+        mov word ptr vTag[bx+2],bp
         call RdLine
         .if (!al)
                 jmp @@done
@@ -8005,19 +8827,24 @@ DoSearch proc uses bx cx dx si di bp
         mov cCnt,0                      ; start - no GoLine walk; ring empty
         mov vcValid,0
         call SeekSoft                   ; hard seek or in-block, as needed
+        call ShowProg                   ; 3.21: the bar reads the HIT's
+                                        ; position (the scan's last refill
+                                        ; can sit a block past it)
         mov al,1
         ret
 @@abort:mov wDest,offset lBuf
         RESTPOS srSave                ; fix 175: re-anchor on the old view
         call SeekSoft
-        xor al,al
-        ret
+        call ShowProg                 ; 3.21: the scan's FillBuf left the
+        xor al,al                     ; 20-cell bar mid-walk - repaint it
+        ret                           ; at the restored position
 @@nf:   RESTPOS srSave
         call SeekSoft
-        mov bx,offset nfTab
-        mov cx,3
-        mov dx,28
-        call PopUp
+        call ShowProg                 ; 3.21: the not-found walk's LAST bar
+        mov bx,offset nfTab           ; state stayed on the status row
+        mov cx,3                      ; after the restore (the "bar stuck
+        mov dx,28                     ; at 100" report): repaint it - the
+        call PopUp                    ; text row is untouched by the scan
         xor al,al
         ret                           ; 2.02g (fix 234): the uses epilogue
 DoSearch endp                          ; replaces the pop bp..pop bx block
@@ -8034,7 +8861,7 @@ MatchStr proc uses bx cx dx si di
                 xor al,al
                 ret
         .endif
-        mov dl,srPat                    ; first pattern char (folded if caseless)
+        mov dl,byte ptr srPat           ; first pattern char (folded if caseless)
         mov dh,srCase
         test dh,dh
         jnz @@scanS
@@ -8325,7 +9152,7 @@ HexDraw proc uses ax bx cx dx si di bp
         mov cx,LINEWID
         rep stosw
 @@next: inc bp
-        cmp bp,LINES_VIS
+        cmp bp,linesVis
         jb @@row
         ret
 HexDraw endp
@@ -8469,6 +9296,9 @@ srValid         db 0
 eofSeen         db 0                    ; 3.00: a read proved the file's
                                         ; end - totLines is final
 escHit          db 0                    ; 3.00: the walk was ESC-aborted
+wNote           db 0                    ; 3.19: WalkMax notes vPos only
+                                        ; when the walk numbers lines
+                                        ; absolutely (a BOF start)
 cfCR            db 0                    ; 3.04: CountFull's CR pending at a
                                         ; block edge - the next block's
                                         ; first byte decides CRLF or CR-only
@@ -8507,6 +9337,8 @@ isFile          db 0            ; set by ParseCmd: NEVER zeroed by Init
 svPage          db 0
 svMode          db 0                    ; video mode at entry (fix 71)
 svForced        db 0                    ; Init forced mode 3 (fix 71)
+scrRows         db 25                   ; actual text rows (BIOS 40h:84h+1)
+linesVis        dw 23                   ; runtime content rows (1..LINES_VIS); set in Init
 svType          db 0            ; fix 171: typematic rate changed,
                                 ; restore on exit (AT+ only)
 sSTDIN          db "STDIN",0
@@ -8527,7 +9359,7 @@ if USE386
 s386            db "This build requires a 386 or higher CPU.",13,10,'$'
 endif
 ; help lines: printed by ShowHelp and drawn inside the F1 window (fix 21)
-helpTab         dw a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19
+helpTab         dw a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20
 if USE386
 a1              db "4VIEW386 ",'0'+VERMAJ,".",'0'+VMIN/10,'0'+VMIN mod 10," - text viewer for DOS",0
 else
@@ -8536,25 +9368,26 @@ endif
 a2              db "Copyright (c) 2025-2026 Javier G. Chamorro",0
 a3              db 0
 a4              db "Navigation:",0
-a5              db " Up/Dn PgUp/Dn Left/Right scroll",0
-a6              db " Home/End top/bottom of file",0
-a7              db 0
-a8              db "Search (LIST-style):",0
-a9              db " F find   S scan   A F3 again",0
-a10             db " ` ^ back-find  ' v back-scan   F9",0
-a11             db " G goto line N",0
-a12             db 0
-a13             db "View:",0
-a14             db " Alt+H hex view of the file",0
-a15             db " I info   Ctrl+P print",0
-a16             db " W toggle word wrap",0
-a17             db "Ctrl+Y mark  Alt+Y recall",0
+a5              db "  Up/Dn         scroll one line",0
+a6              db "  PgUp/PgDn     scroll one page",0
+a7              db "  Home/End      top / bottom of file",0
+a8              db "  Left/Right    shift the window",0
+a9              db 0
+a10            db "Search:",0
+a11            db "  F / S         find / scan  (F3 again)",0
+a12            db "  ` / ^         back-find    (F9 again)",0
+a13            db "  ' / v         back-scan (case-sensitive)",0
+a14            db "  G             goto line N",0
+a15            db 0
+a16            db "View:",0
+a17            db "  Alt+H         hex view    I info popup",0
+a18            db "  Ctrl+P print  W word-wrap  Ctrl+Y mark",0
 if USE386
-a18             db "F1 help  F10 about  ESC exit  4VIEW386",0
+a19             db "F1 help  F10 about  ESC exit  4VIEW386",0
 else
-a18             db "F1 help  F10 about  ESC exit  4VIEW",0
+a19             db "F1 help  F10 about  ESC exit  4VIEW",0
 endif
-a19             db "Mouse: wheel/click scrolls the view",0
+a20             db "Mouse: wheel/click scrolls the view",0
 ; about lines: drawn inside the F10 window (fix 29). @Date/@Time are
 ; stamped by ASMC at assembly time; the quotes are added around their
 ; expansion so the parser accepts the date slashes and time colons.
@@ -8623,7 +9456,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW316>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW322>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
@@ -8643,15 +9476,19 @@ lBuf            equ fName+66                   ; 3.00 (272): was +65 - the
 stBuf           equ lBuf+SLOTSZ                ; 96 bytes (4)
 bBuf            equ stBuf+96                   ; BUFSZ bytes (6)
 cache           equ bBuf+BUFSZ                 ; CACHE_SZ*4 (100)
-svScr           equ cache+CACHE_SZ*4           ; 4000 bytes (22)
-popSave         equ svScr+4000                 ; HLP_H*WWIN*2 (33)
+svScr           equ cache+CACHE_SZ*4           ; up to 60 rows * 160 = 9600 (3.17)
+popSave         equ svScr+9600                 ; HLP_H*WWIN*2 (33)
 vCache          equ popSave+HLP_H*WWIN*2       ; RSLOTS*SLOTSZ (63/85):
                                         ; slots 0..22 are the file view
                                         ; cache, all 46 form the STDIN
                                         ; scrollback ring - one buffer,
                                         ; zeroed by Init (fix 97)
 vPos            equ vCache+RSLOTS*SLOTSZ       ; VPOSN*4 (64)
-tBuf            equ vPos+VPOSN*4               ; 264 bytes (30; 3.00 (272):
+vTag            equ vPos+VPOSN*4               ; 3.20: VPOSN*4 - the exact
+                                                ; 32-bit line number each
+                                                ; vPos entry holds (reads
+                                                ; validate before use)
+tBuf            equ vTag+VPOSN*4               ; 264 bytes (30; 3.00 (272):
                                         ; was 128 - the 7160h/CL=02h
                                         ; long-name buffer needs 261)
 hxBuf           equ tBuf+264           ; 512 bytes (2.02b: was 16, overflowed
