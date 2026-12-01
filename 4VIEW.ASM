@@ -1,5 +1,68 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.34 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.36 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.36 REGRESSION FIX (the 3.35 End bug, -3 build only):
+;   - REPORT: "Si hago End, salta a una linea mas alla del final. La
+;     8086 lo hace bien." The 3.35 CFEND 386 branch broke BOTH halves of
+;     the macro's contract:
+;     (1) it clobbered BX (mov bx,cHead) while CountFull's scan loops
+;         hold BX = the block's END live across every CFEND - the 8086
+;         branch saves/restores it with push/pop for exactly that
+;         reason. With BX destroyed, "cmp si,bx / jae" (the CR block-
+;         edge test) compared SI against slot(line)*4 (0..252), fired
+;         spuriously for almost every CR, armed cfCR mid-block and the
+;         phantom-line paths added one line per block (plus @@ceof's
+;         pending-CR count) - totLines came out inflated and End landed
+;         past the last line. The ring entries were also wrong (see 2),
+;         so the landing's cache read picked a bogus start.
+;     (2) it dropped the "- offset bBuf" of the next-line-start compute
+;         (SI is block-RELATIVE), displacing every ring entry the count
+;         pass wrote by bBuf bytes.
+;     The fix keeps the push/pop BX pair around the 386 body too (DX
+;     needs no save: the 32-bit math never leaves EAX) and restores the
+;     subtraction as "sub eax,offset bBuf" before "add eax,dword ptr
+;     bBase". Verified functionally: both builds emulated end-to-end
+;     (Unicorn x86-16, real binary, INT 21h/10h stubs, End key injected
+;     through the BIOS ring) agree with the Python reference on
+;     totLines/curLine/curPos/eofSeen for 22/23/499+partial/500/5000
+;     line files. -3: 14.324 -> 14.388 bytes; -0 is untouched (the fix
+;     lives inside the CFEND's if USE386).
+;   - Same-pass audit of the other five 3.35 386 branches: VPSTORE/
+;     SAVEPOS/RESTPOS/CachePos/RdLine's unget DEC touch only EAX plus
+;     their operands, and no call site holds a live EAX across them
+;     (the vTag writes precede every VPSTORE by contract) - all clean.
+;     CachePos's 8086 branch leaves DX = high(curPos) as a side effect;
+;     all five call sites verified to not read it.
+;
+; 3.35 386 ROUND (thirteenth pass; the 16-bit-pair leftovers on -3):
+;   - AUDIT: every hot loop re-read for remaining 16-bit pair sequences
+;     in the -3 build. RdLine's store/consume scanners, CountFull's
+;     dword scan, WalkMax (it rides RdLine+CachePos), WrCntRow's pair
+;     painters, U2A32, MOD32/MAPROW/HEXROWS/BLKCP/BLKFIL and the
+;     DrwUp1/DrwDn1 MOVSD slides were already native; five spots were
+;     not - all of them per-LINE costs in the walks (GoLine, WalkMax,
+;     DoSearch, CountFull) or per-row costs in the cold fills:
+;   - VPSTORE (14 sites): the two AX loads / two word stores of curPos
+;     into vPos[reg] become one EAX load / one dword store on -3.
+;   - SAVEPOS/RESTPOS (10 sites): the four word moves through AX become
+;     one dword move through EAX on -3 (ScrUp, DrwUp1 x2, DrwDn1,
+;     DrwCnt, PrintFile, DoSearch x4).
+;   - CachePos: GET32 curPos + two word stores -> one EAX dword copy
+;     (runs once per line in every walk).
+;   - CFEND (CountFull's per-line-end macro): the 386 branch drops the
+;     push/pop BX/DX pair, computes the next line's start as ONE 32-bit
+;     add (movzx eax,si + add eax,bBase - SI's high half is garbage in
+;     a 16-bit segment, movzx reads SI only) and writes cache[]/vPos[]
+;     as dword stores. add di,1/adc bp,0 kept (INC would not produce
+;     the carry the ADC needs). ~14 cycles per line end.
+;   - RdLine's exit tail: the unget adjust (fix 225) is one
+;     "dec dword ptr curPos" on -3; the 8086 branch keeps the sub/sbb
+;     pair. The shared "test dx,dx" exit-reason test that follows is
+;     untouched - a first edit lost it and the binary diff (a jnz
+;     reading the sbb's flags) caught it before shipping.
+;   - The -0 build is BYTE-IDENTICAL to 3.34 (verified by disassembly
+;     diff: only @Time differs); all six changes live in if USE386
+;     branches. -3: 14.598 -> 14.324 bytes (-274).
 ;
 ; 3.34 CLEANUP ROUND (twelfth pass; painters, pop-ups and helpers):
 ;   - The twelfth pass re-read every painter (Draw, DrwHdr/DrwClr/
@@ -3106,8 +3169,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.34
-VMIN        equ 34                       ; 3.34 CLEANUP round; (3.30: VMIN
+VERMAJ      equ 3                       ; product version 3.36
+VMIN        equ 36                       ; 3.36 regression fix; (3.30: VMIN
                                         ; rode the 3.28 value through the
                                         ; whole 3.29 round - the title
                                         ; bar, the F1 help and the About
@@ -3289,12 +3352,21 @@ SLOTPTR macro reg, base, slot
 ;------------------------------------------------------------------------------
 ; VPSTORE reg - record the current line's start (curPos, 32-bit) in the
 ; vPos ring entry at byte offset reg (fix 64). Clobbers AX.
+; 3.35: the -3 build loads/stores ONE dword (the pair walk is a 16-bit
+; idiom); reg is BX/SI/DI - 16-bit addressing either way. Runs once per
+; line in the GoLine/WalkMax/DoSearch walks and once per row in the cold
+; fills, ~8 cycles less per call.
 ;------------------------------------------------------------------------------
 VPSTORE macro reg
+        if USE386
+        mov eax,dword ptr curPos
+        mov dword ptr vPos[reg],eax
+        else
         mov ax,word ptr curPos
         mov word ptr vPos[reg],ax
         mov ax,word ptr curPos+2
         mov word ptr vPos[reg+2],ax
+        endif
         endm
 
 ;------------------------------------------------------------------------------
@@ -3314,20 +3386,34 @@ DROPBUF macro
 ; The pattern was written out at five save and three restore sites
 ; (DrwUp1, DrwDn1, DrwCnt, ScrUp, CountLines); the macros emit exactly
 ; the instructions they replace (fix 124, the SLOTPTR/VPSTORE pattern
-; of fix 74). Clobbers AX, flags dead.
+; of fix 74). Clobbers AX, flags dead. 3.35: -3 moves one dword
+; through EAX (2 instructions); EAX is free at every site - the nearest
+; 32-bit user is DrwBar's push/pop EBX, which rebuilds it from the
+; stack, and RdLine's callers hold no live EAX across the call (its
+; body's EBP/EDX dword work lives inside its own frame).
 ;------------------------------------------------------------------------------
 SAVEPOS  macro var
+        if USE386
+        mov eax,dword ptr curPos
+        mov dword ptr var,eax
+        else
         mov ax,word ptr curPos
         mov word ptr var,ax
         mov ax,word ptr curPos+2
         mov word ptr var+2,ax
+        endif
         endm
 
 RESTPOS macro var
+        if USE386
+        mov eax,dword ptr var
+        mov dword ptr curPos,eax
+        else
         mov ax,word ptr var
         mov word ptr curPos,ax
         mov ax,word ptr var+2
         mov word ptr curPos+2,ax
+        endif
         endm
 
 ;------------------------------------------------------------------------------
@@ -6678,9 +6764,14 @@ WrCntRow endp
 CachePos proc
         mov bx,cHead
         shl bx,2                                ; *4
+        if USE386
+        mov eax,dword ptr curPos                ; 3.35: one dword through EAX
+        mov dword ptr cache[bx],eax             ; (AX/DX pair -> EAX; runs once
+        else                                    ; per line in the walks)
         GET32 curPos,ax,dx
         mov word ptr cache[bx],ax
         mov word ptr cache[bx+2],dx
+        endif
         inc cHead
         and cHead,CACHE_MSK                     ; ring wrap (fix 100)
         .if (cCnt<CACHE_SZ)
@@ -6877,6 +6968,47 @@ WalkMax endp
 ;------------------------------------------------------------------------------
 CFEND   macro
         LOCAL cfe1
+        if USE386
+        ; 3.36 FIX (the 3.35 End regression, "End salta a una linea mas
+        ; alla del final" on -3 only): the 3.35 branch broke BOTH halves
+        ; of the macro's contract. (1) It clobbered BX (mov bx,cHead)
+        ; while the scan loops hold BX = the block's END live across
+        ; every CFEND - the 8086 branch saves it with push/pop for
+        ; exactly that reason. With BX holding slot(line) (0..252),
+        ; "cmp si,bx / jae" at every CR fired the block-edge path
+        ; spuriously: cfCR armed mid-block, the next @@refill's
+        ; first-byte check counted a phantom line per block, and
+        ; @@ceof's pending-CR test added one more at EOF - End landed
+        ; past the last line. (2) It dropped the "- offset bBuf" of the
+        ; next-start compute (SI is block-RELATIVE), so every ring
+        ; entry the walk wrote sat bBuf bytes past the true line start.
+        ; The fix keeps the push/pop BX pair (DX needs no save: the
+        ; 32-bit math never leaves EAX) and does the whole next-start
+        ; as one 32-bit expression: movzx reads SI only (ESI's high
+        ; half is garbage in a 16-bit segment).
+        add di,1                          ; T++ (ADD, not INC: the ADC below
+        adc bp,0                          ; needs ADD's own carry)
+        push bx
+        movzx eax,si                      ; EAX = the scan pointer
+        sub eax,offset bBuf               ; block-relative -> file offset
+        add eax,dword ptr bBase           ; EAX = the next line's start
+        mov bx,cHead
+        shl bx,2
+        mov dword ptr cache[bx],eax       ; ring[cHead] (CachePos inline)
+        inc cHead
+        and cHead,CACHE_MSK
+        cmp cCnt,CACHE_SZ
+        jae cfe1
+        inc cCnt
+cfe1:                                   ; 3.19: vPos: line DI:BP (the line
+        mov bx,di                       ; whose start is EAX). 3.20 FIX:
+        and bx,VPOSN-1                  ; the slot index is DI mod 64 - DI
+        shl bx,2                        ; is the LOW word (BP the high);
+        mov dword ptr vPos[bx],eax      ; 3.19's BP put every note in
+        mov word ptr vTag[bx],di        ; slot 0 below 64K lines;
+        mov word ptr vTag[bx+2],bp      ; 3.20: the tag = the exact line
+        pop bx
+        else
         add di,1                        ; T++ (32-bit, inline)
         adc bp,0
         push bx
@@ -6905,6 +7037,7 @@ cfe1:                                   ; 3.19: vPos: line DI:BP (the line
         mov word ptr vTag[bx+2],bp
         pop dx
         pop bx
+        endif
         endm
 
 ;------------------------------------------------------------------------------
@@ -7847,6 +7980,16 @@ RdLine proc uses bx cx dx si di bp
         mov ax,word ptr bBase+2
         adc ax,0
         mov word ptr curPos+2,ax
+        if USE386
+        ; 3.35: the unget adjust as ONE 32-bit DEC (6 bytes vs the pair's
+        ; 13, same math - fix 225's borrow). No ECX scratch needed after
+        ; all: DEC touches only its operand and flags are dead here.
+        cmp hFull,0                     ; fix 130: the unget slot holds
+        je @F                           ; the byte AT curPos - GetByte had
+        dec dword ptr curPos            ; INC'd bIdx PAST it
+        jmp @@unadj
+@@:
+        else
         cmp hFull,0                     ; fix 130: the unget slot holds
         je @@unadj                      ; the byte AT curPos - GetByte had
         mov ax,word ptr curPos          ; INC'd bIdx PAST it, so fix 127's
@@ -7855,13 +7998,14 @@ RdLine proc uses bx cx dx si di bp
         mov ax,word ptr curPos+2        ; CachePos, SeekSoft) while a peek
         sbb ax,0                        ; was pending. 2.02f (fix 225): the
         mov word ptr curPos+2,ax        ; adjust is a REAL 32-bit decrement
-@@unadj:                                ; - the 1-word DEC wrapped a curPos
-        test dx,dx                        ; low word of 0 (bBase+bIdx on a 64
+        endif                           ; - the 1-word DEC wrapped a curPos
+@@unadj:                                ; low word of 0 (bBase+bIdx on a 64
                                         ; KiB boundary) into +FFFF instead
                                         ; of borrowing from the high word:
                                         ; the reader jumped 64 KiB forward
                                         ; at the next SeekSoft. sub/sbb
                                         ; borrows correctly.
+        test dx,dx                      ; the exit reason decides the AL
         jz @@eores
         mov ax,1                        ; ended on CR/LF: line read
         jmp @@ret0
@@ -10196,7 +10340,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW334>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW336>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
