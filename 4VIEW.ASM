@@ -1,5 +1,58 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.31 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.33 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.33 FIX ROUND (eleventh pass; full audit of the reader engine):
+;   - The eleventh pass re-read the hot machinery end to end: RdLine
+;     (fast/consume/slow scanners, refill, unget, wrap), FillBuf /
+;     GetByte / SeekSoft, WalkMax, CountFull (both SWAR and pair
+;     scanners, the CR-block-edge and abort frontier), GoLine,
+;     CachePos, HexDraw, DrwUp1, ScrDn, MousePoll, Main's whole key
+;     dispatch (Up/Down/PgUp/PgDn/Home/End, Goto, bookmarks, wrap,
+;     hex, the search ASKSEARCH family) and DoSearch/MatchStr. No
+;     further defects found - every contract checked clean.
+;   - OPTIMIZED (ShowProg): the scanning and idle branches each
+;     copied barDen <- fileSize; the copies were identical, so the
+;     store is hoisted out of the branch (one 4-byte copy less per
+;     call - ShowProg runs on EVERY FillBuf, ~24 calls on a 768 KB
+;     End walk) and the now-unreferenced @@calc marker is gone.
+;   - Dead-code scanners still report nothing beyond the three
+;     intentional data symbols (ZPAD/BSSPAD, FILEEND stamp) and the
+;     BMEMTOP documentation marker.
+;
+; 3.32 FIX ROUND (tenth pass; inc/inc -> add 2 on the 386, one real
+; bug it exposed, full re-audit):
+;   - FIXED (WrCntRow's pair loop, 386 build only - the missing 77th
+;     column): the loop tail's "jnc @@feven" is supposed to read the
+;     ODD-WIDTH carry of "shr cx,1" (visCols odd -> paint the last,
+;     unpaired column). But the 386 body advanced DI with ADD2 di
+;     ("add di,2") INSIDE the loop, and ADD2's 386 expansion is a
+;     flags-clobbering ADD - the jnc read the LAST add's carry (0
+;     for any even DI, i.e. almost always) and skipped the odd tail
+;     char: every FULL row painted 76 of 77 columns on the 80-column
+;     screen, leaving the 77th as the pad's space. The 8086 build was
+;     never wrong (its LOOP does not touch CF). Fixed with the 3.29
+;     PopAsk idiom: one flagless "lea di,[di+4]" advances DI past
+;     both stores ("mov es:[di],ax" + "mov es:[di+2],ax"), the jnc is
+;     shr's own parity again, and the loop is 2 bytes shorter (the
+;     PADN alignment pad above recomputes by itself).
+;   - OPTIMIZED (the requested inc/inc -> add 2 sweep, 386 build):
+;     the only literal inc/inc pair the -3 build still emitted was
+;     PopAsk's cursor park (inc dh / inc dh -> ADD2 dh: 1 byte
+;     shorter on the 386, the same 4 clocks on an 8088; flags are
+;     dead - the next mov re-arms them). The two hand-rolled
+;     "if USE386 add ax,2 / else inc ax inc ax" sites (ShowProg's
+;     gauge row, DrwDn1's bottom row) are now plain "ADD2 ax" calls -
+;     the macro emits the identical bytes; one source form less.
+;     (The remaining inc/inc texts in the source are ADD2's own 8086
+;     expansion and the 8086-only branches - correct as they are.)
+;   - The tenth pass audited the bodies not re-read this round
+;     (FillStdin, RingPaint, WrTxt, DrwHdr, DrwClr, DrwCnt's fill and
+;     tail, PopUp, PopLine, PopAsk, AskPaint, AskSrch, U2A, U2A2,
+;     MatchStr, PrintFile's tails, ScrUp's slow tail, Init's LFN
+;     probe/open, DrwBar's thumb math): no further defects found.
+;     The dead-code scanners still report nothing beyond the three
+;     intentional data symbols (ZPAD/BSSPAD alignment pads, FILEEND
+;     stamp) and the BMEMTOP documentation marker.
 ;
 ; 3.31 FIX ROUND (ninth pass; full audit - dead code + the GoLine
 ; contract):
@@ -3030,8 +3083,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.31
-VMIN        equ 31                       ; 3.31 FIX round; (3.30: VMIN
+VERMAJ      equ 3                       ; product version 3.33
+VMIN        equ 33                       ; 3.33 FIX round; (3.30: VMIN
                                         ; rode the 3.28 value through the
                                         ; whole 3.29 round - the title
                                         ; bar, the F1 help and the About
@@ -4353,16 +4406,13 @@ StatLoad proc
         ; 3.17: status row = linesVis+1
         push ax
         mov ax,linesVis
-        inc ax
+        inc ax                          ; the status row = linesVis+1
         mov cx,rowLen
         mul cx
-        if USE386
-        add ax,2                        ; 386: shorter when flags dead (P480)
-        else
-        inc ax
-        inc ax                          ; 8086: faster than add ax,2 (P496)
-        endif
-        mov di,ax
+        ADD2 ax                         ; 3.32: the ADD2 macro (was a
+        mov di,ax                       ; hand-rolled if/else - same bytes;
+                                        ; the inc ax ABOVE the mul stays -
+                                        ; it is the row, not a +2)
         pop ax
         add di,ax                       ; + dots offset
         mov ah,ATTR_STAT or 80h        ; blink bit set
@@ -4424,12 +4474,18 @@ ShowProg proc uses ax bx cx dx si di
         ;   - boot before any read: rdHi=0, the rail paints empty.
         .if (scanning)
                 CPY32 barNum,curPos
-                CPY32 barDen,fileSize
-                jmp @@calc
+        .else
+                CPY32 barNum,rdHi
         .endif
-        CPY32 barNum,rdHi
-        CPY32 barDen,fileSize
-@@calc: if USE386
+        CPY32 barDen,fileSize           ; 3.33: the denominator is fileSize
+                                        ; in BOTH branches - the two CPY32
+                                        ; pairs were identical copies; one
+                                        ; store less per refill (ShowProg
+                                        ; runs on every FillBuf during a
+                                        ; walk, ~24 times on a 768 KB file).
+                                        ; The @@calc marker went with the
+                                        ; jmp: nothing targets it now
+        if USE386
         ; 3.13: native 32-bit path - avoids NRM32 variable shift loop
         ; (up to 16 iterations on >64K files). One MUL+DIV r32, exact
         ; for any size, ~same cost as the 16-bit form on a 386 and far
@@ -6429,13 +6485,8 @@ DrwDn1 proc
         mov ax,linesVis
         mov cx,rowLen
         mul cx
-        if USE386
-        add ax,2                        ; 386: shorter when flags dead (P480)
-        else
-        inc ax
-        inc ax                          ; 8086: faster than add ax,2 (P496)
-        endif
-        mov di,ax
+        ADD2 ax                         ; 3.32: the ADD2 macro (was a
+        mov di,ax                       ; hand-rolled if/else - same bytes)
         call WrCntRow
         call DrwBar
         call DrwSt
@@ -6550,10 +6601,25 @@ WrCntRow proc
         mov ah,bh                       ; these visCols chars are data (99)
         if USE386
         mov es:[di],ax                  ; fix 160: 5+2 vs STOSW ~11/cell
-        ADD2 di
-        mov al,bl
-        mov es:[di],ax
-        ADD2 di
+        mov al,bl                       ; 3.32 FIX (the missing 77th
+                                        ; column): ADD2 di emitted
+        mov es:[di+2],ax                ; "add di,2" here - the jnc below
+        lea di,[di+4]                   ; read THAT carry, not shr cx,1's
+                                        ; parity bit, so the odd tail char
+                                        ; was skipped whenever the last
+                                        ; add left CF=0 (almost always):
+                                        ; the 386 build painted 76 of 77
+                                        ; columns on every full row. LEA
+                                        ; advances DI past both stores in
+                                        ; ONE flagless instruction (the
+                                        ; 3.29 PopAsk idiom) and the jnc
+                                        ; is shr's own parity again - the
+                                        ; 8086 build was never wrong
+                                        ; (LOOP keeps CF). The LEA also
+                                        ; replaces the two ADD2s (2 bytes
+                                        ; shorter); the PADN pad above
+                                        ; recomputes from the offsets, so
+                                        ; the loop head stays 4-aligned
         dec cx                          ; fix 134: DEC/JNZ on -3 (LOOP is
         jnz @@p                         ; 11 cycles taken on a 386)
         else
@@ -8928,8 +8994,11 @@ AskPaint proc uses ax bx cx dx si di
         ; the user asked for): row popRow+2 (the input row), column
         ; popCol+1+askCnt - past the left border plus the typed chars
         mov dh,byte ptr popRow
-        inc dh
-        inc dh                          ; DH = the input row
+        ADD2 dh                         ; 3.32: DH = the input row (was
+                                        ; inc/inc - 1 byte shorter on the
+                                        ; 386, same 4 clocks on the 8086;
+                                        ; flags dead: the mov ah,2 below
+                                        ; reloads them anyway)
         mov dl,byte ptr popCol
         inc dl                          ; DL = past the left border
         mov al,byte ptr askCnt
@@ -10104,7 +10173,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW331>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW333>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
