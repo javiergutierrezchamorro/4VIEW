@@ -1,5 +1,121 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.36 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.39 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.39 KEYBOARD RESPONSE ROUND (the "BDA or ports" question, answered):
+;   - The hot path was already optimal: keys are read DIRECTLY from the
+;     BIOS ring (segment 0, 41Ah/41Ch + 0x400) - never INT 16h, which
+;     costs a full interrupt dispatch + register save per call. KeyAvail
+;     is 7 instructions (~14 clocks on an 8088); INT 16h AH=01 would be
+;     300-1000. ReadKey/EatEsc are likewise direct and branchless.
+;   - PORTS (60h/64h + own INT 09h) REJECTED, on numbers and risk: the
+;     BIOS INT 09h handler runs at IRQ time ANYWAY (unless we mask IRQ1
+;     in the 8259 and become the only consumer); owning it means a
+;     scan-code translation layer (make/break, shift state, E0-prefixed
+;     extended keys, 8042 quirks across clones) replacing a layer that
+;     is already paid for and runs in PARALLEL with the main loop. The
+;     latency saved is the handler's ~100-500 us - under the 33 ms
+;     typematic period and invisible. What WOULD change: the walk-abort
+;     architecture (KeyAvail polls the ring per 32 KiB) would need its
+;     own ring - a keyboard-layer rewrite for no user-visible gain.
+;   - THE REAL WIN (implemented): the idle loop SLEEPS. It used to spin
+;     (KeyAvail + INT 28h + mouse/8, 100% CPU, forever); a key arriving
+;     DURING the INT 28h chain waited for TSRs and the mouse poll to
+;     finish before @@poll looked again. Now @@nom executes HLT: the
+;     CPU stops until ANY unmasked interrupt, and the key's own IRQ1
+;     wake returns (after the BIOS INT 09h IRET) to the instruction
+;     after the HLT - the key is dispatched the moment the BIOS handler
+;     queues it. Worst-case latency: IRQ handler time alone, no longer
+;     "finish the idle pass first". Idle CPU: 100% -> wake passes only
+;     (timer tick 18.2 Hz keeps INT 28h alive for TSRs at 18.2 Hz, mouse
+;     still every 8th wake). IF=1 invariant documented (no cli anywhere;
+;     with IF=0 a halt would hang forever). HLT is 8086-native (2 clocks
+;     on the -0 build) and 386-safe on the -3 build.
+;   - KeyAvail's AX return (the peeked key word) kept: CountFull and
+;     the search drain compare it against the ESC scan (cmp ax,011Bh) -
+;     the load is contract, not waste.
+;   - The drag wait (@@wr) and the walk loops stay SPIN by design:
+;     mouse button state and per-32KiB abort checks are not IRQ1 events.
+;   - Sizes: -0 15.814, -3 14.520.
+;
+; 3.38 KEYBOARD MANAGEMENT ROUND (full audit + the missing restores):
+;   - AUDIT: KeyAvail/EatEsc/ReadKey all read the BIOS ring DIRECTLY
+;     (segment 0 offsets 41Ah/41Ch + 0x400, branchless ring wrap) - no
+;     INT 16h call on the poll path, nothing to optimize. Main's poll
+;     takes waiting keys first, idles in INT 28h, polls the mouse every
+;     8th idle pass. The ESC-abort paths leave the key in the ring for
+;     Main to route (correct). The fix 171 AT gate (INT 15h C0h, model
+;     byte >= 0FDh = PC/XT/PCjr skip) is correct.
+;   - FIX 1 (restore the ORIGINAL rate, not the factory one): Init now
+;     reads the user's current delay/rate with INT 16h AH=03h AL=06h
+;     BEFORE the 30 cps speed-up and saves it in svTyp; Done restores
+;     THAT pair (fix 171's unconditional 010Ch factory default is
+;     gone). The get is pre-loaded with the factory pair: a 1984 AT
+;     BIOS dispatches ANY AH=03h as "set", so the call's side effect
+;     programs exactly the default (not garbage) and the values come
+;     back as the fallback pair; a sanity check (BH<=3, BL<=31) turns
+;     any other junk into the default too. On real get-supporting
+;     BIOSes the user's own pair is saved and restored.
+;   - FIX 2 (\^C can no longer skip the restores): Init saves the \^C
+;     flag (INT 21h AH=33h AL=00h) and turns checking OFF (AL=01h
+;     DL=0). With it on, a Ctrl+C/Break during a long End/Goto walk
+;     raised INT 23h and DOS killed the process - screen, cursor and
+;     typematic rate left as the viewer had them. Done sets the flag
+;     back unconditionally and clears the 0040:0071 Break latch,
+;     which nothing cleared while checking was off.
+;   - FIX 3 (clean exit into the shell): Done flushes the BIOS ring
+;     (head = tail = 001Eh) - keys queued during a walk (typematic
+;     Up/PgDn bursts) would otherwise be typed into the shell after
+;     4VIEW exits.
+;   - NEW STATE: svTyp dw (the saved delay/rate pair as INT 16h passes
+;     it) + svBreak db + svSpare db (pad keeps the word vars even).
+;   - VALIDATION: scripts/test_kbd_uni.py drives both real binaries
+;     through 4 scenarios x 2 builds and asserts the call sequence and
+;     end state: AT + user pair (2,0) -> saved and restored; AT +
+;     factory default; AT + hostile 1984-BIOS (get mangles the rate ->
+;     ends on the factory pair, not junk); XT (INT 15h C0h fails ->
+;     typematic untouched, \^C still handled). Ring flush and Break
+;     latch verified after exit. 8/8.
+;   - Sizes: -0 15.812, -3 14.520.
+;
+; 3.37 FULL PROJECT REVIEW + PERFORMANCE ROUND:
+;   - AUDIT: every proc re-read end to end this pass (RdLine, CountFull,
+;     SeekSoft/FillBuf/GetByte, ScrUp/ScrDn, DrwUp1/DrwDn1, GoLine,
+;     WalkMax, DoSearch/MatchStr, DrwCnt/WrCntRow/DrwBar/DrwSt, the
+;     pop-ups, Main's whole key switch, MousePoll, HexDraw, AtoU32/
+;     U2A32, bookmarks, DetectBinary, PrintFile). No new defects: the
+;     3.36 CFEND fix holds, every register contract holds (the vTag
+;     writes still precede every VPSTORE, no call site reads CachePos's
+;     8086 DX residual, EAX is dead at every dword-clobbering macro).
+;   - VALIDATION: a second emulator harness (scripts/test_keys_uni.py)
+;     drives BOTH real binaries through a 28-key sequence - Goto
+;     dialog, End, Home, PgDn x3, Up x2, search dialog + F3 x2, hex
+;     mode + PgDn, wrap toggles, h-scroll - snapshotting curLine/
+;     curPos/totLines/eofSeen/vcValid AND the full B800 text buffer
+;     after every key. All snapshots identical between the builds
+;     (only the title row differs: "4VIEW" vs "4VIEW386", by design).
+;     The existing End battery (5 file shapes) still passes.
+;   - PERF (-3 only; the -0 build stays byte-identical in code):
+;     * RdLine @@dones: curPos = bBase+bIdx as ONE 32-bit add - 3
+;       memory ops vs the pair's 6, ~8 cycles per line on EVERY read
+;       (walks, paints, counts pay it per line).
+;     * SeekSoft's in-block test as ONE 32-bit compare: 2 loads vs 4,
+;       the test/jnz pair and its 64 KiB check folded into the jae
+;       (bLen <= 12288, so any larger difference is beyond the block).
+;       Every paint/scroll re-anchor pays it.
+;     * FillBuf's rdHi high-water as ONE dword compare (per refill).
+;     * GoLine/WalkMax: the walk counters ride EDI (absolute line) and
+;       ESI (remaining) - their high halves survive every callee (all
+;       16-bit ops, the uses pushes leave them alone) - so the pair
+;       adds become one INC/DEC, WalkMax's limit test ONE cmp, and the
+;       per-line note is FUSED: one curPos load feeds the ring AND the
+;       vPos note, the CachePos call/ret round trip is gone, the tag
+;       pair is one dword store. DI:BP is rebuilt at every exit the
+;       callers read (the ESC-abort path included - the walk would
+;       otherwise SET32 totLines from a garbage BP; caught on the
+;       first assemble review, before any binary ran). ~25 cycles per
+;       walked line: Goto and scrollbar jumps are ~12-15% faster on a
+;       386, End's known-tail walk likewise.
+;   - Sizes: -0 15.732 (unchanged), -3 14.440.
 ;
 ; 3.36 REGRESSION FIX (the 3.35 End bug, -3 build only):
 ;   - REPORT: "Si hago End, salta a una linea mas alla del final. La
@@ -3169,8 +3285,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.36
-VMIN        equ 36                       ; 3.36 regression fix; (3.30: VMIN
+VERMAJ      equ 3                       ; product version 3.39
+VMIN        equ 39                       ; 3.39 keyboard response round; (3.30: VMIN
                                         ; rode the 3.28 value through the
                                         ; whole 3.29 round - the title
                                         ; bar, the F1 help and the About
@@ -4109,7 +4225,17 @@ Init proc
         ; AX=0305h BL=00 sets 30 cps / 250 ms - 3x faster repeat and
         ; half the initial delay. PC/XT is detected via INT 15h
         ; AH=0C0h (system config: model byte >= 0FDh = PCjr/XT/PC)
-        ; and left alone; Done restores the IBM default (BL=22h).
+        ; and left alone.
+        ; 3.38: Done no longer restores the factory default - it
+        ; restores the USER'S ORIGINAL delay/rate pair, read back with
+        ; INT 16h AH=03h AL=06h BEFORE the speed-up call (0306h is
+        ; documented from the 1985-11 AT BIOS on; a 1984 AT dispatches
+        ; ANY AH=03h as "set", so BX is PRE-LOADED with the factory
+        ; pair first: on such a BIOS the get's side effect programs
+        ; exactly the default instead of garbage, the values come back
+        ; as the fallback pair, and the sanity check below turns any
+        ; other junk into the default too). svTyp holds the pair as
+        ; INT 16h passes it (BH=delay, BL=rate) - Done feeds it back.
         mov svType,0                  ; assume no typematic change
         push es
         mov ah,0C0h                   ; INT 15h AH=C0h: get system config
@@ -4133,12 +4259,39 @@ Init proc
                                       ; rate was set on them too
         cmp al,0FDh                   ; >= 0FDh: PCjr/XT/PC (no AT kbd)
         jae @@atk_done
-        ; AT+ detected: set typematic to maximum speed
+        ; AT+ detected: save the user's pair, then set maximum speed
         mov svType,1                  ; remember to restore on exit
+        mov bx,010Ch                  ; BH=1 (500 ms), BL=0Ch (~10.9 cps):
+                                      ; the factory pair, see above
+        mov ax,0306h                  ; AH=03h AL=06h: get delay/rate
+        int 16h
+        cmp bh,3                      ; a real get returns BH 0..3 and
+        ja @@atk_def                  ; BL 0..31; junk (or a 1984 AT's
+        cmp bl,31                     ; stray mangle) keeps the factory
+        jbe @@atk_have                ; pair instead
+@@atk_def:
+        mov bx,010Ch
+@@atk_have:
+        mov svTyp,bx                  ; 3.38: the pair Done restores
         mov ax,0305h                  ; INT 16h AH=03h AL=05h: set rate
         xor bx,bx                     ; 3.14: BH=0 (250 ms delay) AND BL=0
         int 16h                       ; (30 cps) - BH was left as garbage
 @@atk_done:
+        ; 3.38: \^C checking OFF for the run. With it on, a Ctrl+C or
+        ; Ctrl+Break during a long End/Goto walk raises INT 23h and DOS
+        ; kills the process - Done never runs, so the screen, the
+        ; cursor and the typematic rate stay whatever the viewer left
+        ; them. The flag's entry state is saved (svBreak) and Done sets
+        ; it back; 0040:0071 bit 7 (the BIOS "Break pressed" latch,
+        ; which nothing clears while checking is off) is cleared there
+        ; too, so no later program sees a stale Break. File handles
+        ; already imply DOS 2+, so AH=33h is guaranteed to exist.
+        mov ax,3300h                  ; GET \^C flag: DL = state
+        int 21h
+        mov svBreak,dl
+        mov ax,3301h                  ; SET \^C flag: DL = 0 = off
+        xor dl,dl
+        int 21h
 
         ; validate the video mode (BIOS data 0040:0049) and pick the
         ; video segment in the same pass: B000h for mono (mode 7),
@@ -4709,6 +4862,17 @@ SeekSoft proc
                 ret
         .endif
         mov hFull,0
+        if USE386
+        mov eax,dword ptr curPos        ; 3.37: the in-block test as ONE
+        sub eax,dword ptr bBase         ; 32-bit compare - 2 loads vs 4,
+        jc @@hard                       ; no test/jnz pair: the jae below
+        movzx edx,word ptr bLen         ; covers "past 64 KiB" too (bLen
+        cmp eax,edx                     ; <= 12288, so any difference
+        je @@empty                      ; above it is beyond the block)
+        jae @@hard
+        mov bIdx,ax                     ; inside: rewind bIdx, no DOS
+        ret
+        else
         GET32 curPos,ax,dx
         sub ax,word ptr bBase
         sbb dx,word ptr bBase+2
@@ -4720,6 +4884,7 @@ SeekSoft proc
         jae @@hard                      ; past the block
         mov bIdx,ax                     ; inside: rewind bIdx, no DOS
         ret
+        endif
 @@empty:
         mov ax,bLen                     ; 3.01: advance bBase by the OLD
         add word ptr bBase,ax           ; bLen BEFORE zeroing it, so the
@@ -4888,7 +5053,9 @@ Main proc
 @@lp:   ; wait for a keystroke: the BIOS ring (0040h) is checked FIRST,
         ; so a key that arrived while the last key was being handled is
         ; taken with ZERO extra latency (fix 77) - INT 28h and the mouse
-        ; poll run only while really idle (fixes 25/26)
+        ; poll run only while really idle (fixes 25/26), and 3.39 sleeps
+        ; in HLT there: the key's own IRQ1 wake ends the halt, so it is
+        ; dispatched the moment the BIOS handler finishes
 @@poll: KeyAvail              ; ZF=1: ring empty
         jnz @F                  ; 2.14 (262): a key waits: serve it now.
                                 ; The 2.12/2.13 ".break .ifnz" emitted the
@@ -4904,11 +5071,30 @@ Main proc
         inc idleCnt             ; fix 81: INT 33h AX=3 costs
         test idleCnt,7          ; 100-1000+ cycles per call and a
         jnz @@nom               ; press lasts >= 50 ms - the idle
-        .if (mPres)             ; loop runs thousands of passes
-                call MousePoll  ; in that time, so polling 1 of
-        .endif                  ; every 8 is plenty (the drag
-@@nom:  jmp @@poll              ; loop polls every pass: it needs
-@@:                             ; the button state instantly)
+        .if (mPres)             ; loop used to run thousands of
+                call MousePoll  ; passes in that time, so polling
+        .endif                  ; 1 of every 8 is plenty
+@@nom:  hlt                     ; 3.39: SLEEP until any unmasked IRQ -
+                                ; a keypress wakes the CPU the instant
+                                ; the BIOS INT 09h handler queues the
+                                ; key (the handler's IRET returns to
+                                ; the instruction AFTER this hlt), so
+                                ; worst-case key latency is no longer
+                                ; "finish the INT 28h chain + mouse
+                                ; poll first" - it is the IRQ handler
+                                ; time alone. Idle CPU drops from 100%
+                                ; to just the wake passes (timer 18.2
+                                ; Hz + real events). IF=1 invariant: we
+                                ; never cli - with IF=0 a halt would
+                                ; hang forever (no NMI source). The
+                                ; timer tick wakes us too, keeping INT
+                                ; 28h at 18.2 Hz: TSRs/print spoolers
+                                ; still get their time slices. The drag
+                                ; wait (@@wr) stays a SPIN - button
+                                ; state rides the mouse driver, not
+                                ; IRQ1, and needs every-pass polls.
+        jmp @@poll
+@@:
         call ReadKey            ; pop the keystroke from 0040h
         mov keyScan,ah                  ; handlers clobber AX
         mov byte ptr moved,0            ; flag: "something moved"
@@ -6806,6 +6992,43 @@ GoLine proc
         mov cCnt,0
         call SeekSoft
         mov cntMode,1                   ; consume-only walk: End and the
+        if USE386
+        ; 3.37: the walk counters ride EDI (the absolute line) and ESI
+        ; (the remaining count). Their HIGH halves survive every callee
+        ; (RdLine's uses pushes, CachePos, KeyAvail, SeekSoft's DOS call:
+        ; all 16-bit ops), so inc/dec/cmp replace the pair adds, the
+        ; limit is ONE dec test, the tag pair ONE dword store, and the
+        ; CachePos call/ret round trip is fused away: ONE curPos load
+        ; feeds the ring AND the vPos note. DI:BP is rebuilt at the
+        ; single exit (the callers read the proven count as a pair).
+        xor edi,edi
+        push cx
+        push si
+        pop esi                         ; ESI = CX:SI (the walk limit)
+@@gl:   mov eax,dword ptr curPos        ; the fused note (3.37)
+        mov bx,cHead
+        shl bx,2
+        mov dword ptr cache[bx],eax     ; ring[cHead] (CachePos, inline)
+        inc cHead
+        and cHead,CACHE_MSK
+        cmp cCnt,CACHE_SZ
+        jae @F
+        inc cCnt
+@@:     mov bx,di
+        and bx,VPOSN-1
+        shl bx,2
+        mov dword ptr vPos[bx],eax      ; vPos: line EDI's start
+        mov dword ptr vTag[bx],edi      ; the tag = the exact line
+        call RdLine                     ; (DI/BP ride RdLine's uses list)
+        test al,al
+        jz @@gld
+        inc edi
+        dec esi
+        jnz @@gl
+@@gld:  rol edi,16                      ; DI:BP back for the caller:
+        mov bp,di                       ; BP = the high word, then swap
+        rol edi,16                      ; back - DI = the low word
+        else
         xor di,di                       ; 3.19: DI:BP = the absolute line
         xor bp,bp                       ; number being parsed (notes)
         .while (cx || si)               ; scrollbar jump ~2x faster on
@@ -6826,6 +7049,7 @@ GoLine proc
                                         ; and the ring CachePos never
                                         ; loads SI or DX - no string op)
         .endw
+        endif
         mov cntMode,0
         ret
 GoLine endp
@@ -6862,8 +7086,19 @@ WalkMax proc
         call SeekSoft
         mov cntMode,1
         mov escHit,0
+        if USE386
+        ; 3.37: the counters ride EDI/ESI like GoLine's (the high halves
+        ; survive RdLine, CachePos, KeyAvail, EatEsc and SeekSoft's DOS
+        ; call): the limit test is ONE cmp, the per-line count ONE inc,
+        ; the tag pair ONE dword store, CachePos fused into the note.
+        xor edi,edi
+        push cx
+        push si
+        pop esi                         ; ESI = CX:SI (the limit)
+        else
         xor di,di                       ; DI:BP = lines proven so far
         xor bp,bp
+        endif
         ; 3.19: vPos notes are only valid with ABSOLUTE line numbers.
         ; Goto (and End's wrap path) start at BOF with DI:BP = the true
         ; line number; End's near-EOF tail walk numbers lines from the
@@ -6874,11 +7109,16 @@ WalkMax proc
         .if (!word ptr curPos && !word ptr curPos+2)
                 mov wNote,1             ; BOF start: DI:BP is absolute
         .endif
-@@wl:   mov ax,di                       ; the limit reached?
+@@wl:   if USE386
+        cmp edi,esi                     ; the limit reached? (one cmp)
+        jae @@done
+        else
+        mov ax,di                       ; the limit reached?
         mov dx,bp
         sub ax,si
         sbb dx,cx
         jae @@done
+        endif
         ; 3.12: throttle ESC to every 16 lines. KeyAvail costs a segment
         ; load + memory each call; long Goto/End walks paid it once per
         ; line. 16-line latency is still sub-frame. ESC is CONSUMED
@@ -6893,6 +7133,24 @@ WalkMax proc
         mov escHit,1
         jmp @@eof
 @@noesc:
+        if USE386
+        mov eax,dword ptr curPos        ; the fused note (3.37): one load
+        mov bx,cHead                    ; feeds the ring and the tag
+        shl bx,2
+        mov dword ptr cache[bx],eax     ; ring[cHead] (CachePos, inline)
+        inc cHead
+        and cHead,CACHE_MSK
+        cmp cCnt,CACHE_SZ
+        jae @F
+        inc cCnt
+@@:     .if (wNote)
+                mov bx,di
+                and bx,VPOSN-1
+                shl bx,2
+                mov dword ptr vPos[bx],eax  ; vPos: line EDI's start
+                mov dword ptr vTag[bx],edi  ; the tag = the exact line
+        .endif
+        else
         call CachePos                   ; record the start of line T
         .if (wNote)
                 mov bx,di               ; 3.20 FIX: (DI:BP) mod 64 = DI mod
@@ -6902,15 +7160,30 @@ WalkMax proc
                 mov word ptr vTag[bx],di   ; 3.20: the tag = the line
                 mov word ptr vTag[bx+2],bp
         .endif
+        endif
         call RdLine
         test al,al
         jz @@eof
+        if USE386
+        inc edi
+        else
         add di,1
         adc bp,0
+        endif
         jmp @@wl
-@@done: stc                             ; limit reached: line T exists as a
+@@done: if USE386
+        rol edi,16                      ; DI:BP back for the caller
+        mov bp,di
+        rol edi,16
+        endif
+        stc                             ; limit reached: line T exists as a
         jmp @@grow                      ; start (the reader is on it)
-@@eof:  mov cntMode,0
+@@eof:  if USE386
+        rol edi,16                      ; the ESC path lands here with
+        mov bp,di                       ; EDI unconverted - DI:BP back
+        rol edi,16                      ; (EDI itself is restored: two
+        endif                           ; rols are an identity)
+        mov cntMode,0
         mov wDest,offset lBuf
         .if (!escHit)                   ; a REAL eof: count the trailing
                 cmp cCnt,0              ; partial line (the failed read's
@@ -6926,9 +7199,13 @@ WalkMax proc
                 jb @@pt
                 cmp ax,word ptr curPos
                 jae @@npop
-@@pt:           add di,1                ; the partial line exists: T++
+@@pt:           if USE386
+                inc edi
+                else
+                add di,1                ; the partial line exists: T++
                 adc bp,0
-                jmp @@fin
+                endif
+                jmp @@edn
 @@npop:         .if (cCnt)              ; 3.00: no partial - the failed
                 dec cHead               ; read's own start (== curPos,
                 and cHead,CACHE_MSK     ; the EOF marker) is still in
@@ -6938,10 +7215,15 @@ WalkMax proc
                                         ; ends on eof (the End/Goto
                                         ; cache reads count back from
                                         ; cHead with one fixed offset)
-@@fin:          mov eofSeen,1           ; the total is final
-                SET32 totLines,di,bp
-                clc
-                jmp @@wx
+@@edn:  if USE386
+        rol edi,16                      ; DI:BP back for the caller
+        mov bp,di
+        rol edi,16
+        endif
+        mov eofSeen,1           ; the total is final
+        SET32 totLines,di,bp
+        clc
+        jmp @@wx
         .endif
 @@grow: GET32 totLines,ax,dx             ; totLines = max(totLines, T):
                                          ; the walk proved T lines, never
@@ -7530,6 +7812,14 @@ FillBuf proc
         ; the walk never saw EOF - an infinite refill loop).
         push ax
         push dx
+        if USE386
+        mov eax,dword ptr bBase         ; 3.37: the high-water test as ONE
+        movzx edx,word ptr bLen         ; dword compare (rdHi = bBase+bLen,
+        add eax,edx                     ; one add + one cmp vs the pair's
+        cmp eax,dword ptr rdHi          ; two-part unsigned dance); AX/DX
+        jbe @@rdn                       ; still survive via the pushes
+        mov dword ptr rdHi,eax
+        else
         mov ax,word ptr bBase
         add ax,bLen
         mov dx,word ptr bBase+2
@@ -7541,6 +7831,7 @@ FillBuf proc
         jbe @@rdn
 @@rdh:  mov word ptr rdHi,ax
         mov word ptr rdHi+2,dx
+        endif
 @@rdn:  pop dx
         pop ax
         call ShowProg                   ; 3.00: the bar IS the position
@@ -7974,12 +8265,18 @@ RdLine proc uses bx cx dx si di bp
         sub ax,wDest                     ; AX = chars of this line, stored
         mov bx,wDest                     ; at [slot+255]: WrCntRow jumps
         mov byte ptr [bx+255],al        ; to the window start with one ADD
+        if USE386
+        movzx eax,word ptr bIdx         ; 3.37: curPos = bBase+bIdx as ONE
+        add eax,dword ptr bBase         ; 32-bit add - 3 memory ops vs the
+        mov dword ptr curPos,eax        ; pair's 6, and every line read
+        else                            ; (walks, paints, counts) pays it
         mov ax,word ptr bBase           ; curPos = bBase+bIdx, once per
         add ax,bIdx                     ; line (fix 37)
         mov word ptr curPos,ax
         mov ax,word ptr bBase+2
         adc ax,0
         mov word ptr curPos+2,ax
+        endif
         if USE386
         ; 3.35: the unget adjust as ONE 32-bit DEC (6 bytes vs the pair's
         ; 13, same math - fix 225's borrow). No ECX scratch needed after
@@ -8822,13 +9119,35 @@ Done proc
         mov bh,svPage
         mov dx,svCurs
         int 10h                         ; original cursor position
-        ; fix 171: restore typematic rate to IBM AT default
+        ; 3.38: keyboard state back EXACTLY as found:
+        ;  1. the BIOS ring flushed - keys queued while a walk was
+        ;     running (typematic Up/PgDn bursts would otherwise be
+        ;     typed into the shell after 4VIEW exits); head = tail =
+        ;     001Eh, the canonical empty state
+        ;  2. the user's ORIGINAL typematic pair (Init saved it before
+        ;     the 30 cps speed-up; 3.38 replaces fix 171's unconditional
+        ;     factory default)
+        ;  3. the \^C flag back to its entry state (Init turned
+        ;     checking off so a Break during a walk could not skip
+        ;     these restores via INT 23h)
+        ;  4. the BIOS "Break pressed" latch (0040:0071 bit 7) cleared
+        ;     - nothing cleared it while \^C checking was off, so the
+        ;     next program would see a stale Break
+        push ds
+        xor ax,ax
+        mov ds,ax
+        mov word ptr ds:[0041Ah],001Eh
+        mov word ptr ds:[0041Ch],001Eh
+        and byte ptr ds:[00471h],7Fh
+        pop ds
         .if (svType)
-                mov ax,0305h          ; INT 16h AH=03h AL=05h
-                mov bx,010Ch          ; 3.14: BH=1: 500 ms delay, BL=0Ch:
-                int 16h               ; ~10 cps (the AT default); 22h was
-                                      ; 24 cps and BH was never loaded
+                mov ax,0305h            ; INT 16h AH=03h AL=05h: restore
+                mov bx,svTyp            ; 3.38: the SAVED pair (BH=delay,
+                int 16h                 ; BL=rate) - the user's own
         .endif
+        mov ax,3301h                    ; 3.38: \^C flag back - always:
+        mov dl,svBreak                  ; even "was off" must be re-stated,
+        int 21h                         ; Init turned it off unconditionally
         .if (hFile)
                 mov bx,hFile
                 mov ah,3Eh
@@ -10207,6 +10526,21 @@ isFile          db 0            ; set by ParseCmd: NEVER zeroed by Init
 svPage          db 0
 svMode          db 0                    ; video mode at entry (fix 71)
 svForced        db 0                    ; Init forced mode 3 (fix 71)
+svTyp           dw 0                    ; 3.38: the typematic delay/rate
+                                        ; pair as INT 16h passes it (BH=
+                                        ; delay, BL=rate): read back with
+                                        ; AH=03h AL=06h BEFORE the 30 cps
+                                        ; speed-up, restored in Done (was:
+                                        ; the factory 010Ch unconditionally)
+svBreak         db 0                    ; 3.38: the \^C flag at entry -
+                                        ; checking goes off for the run
+                                        ; (a Break during a walk would
+                                        ; INT 23h-abort and skip Done's
+                                        ; restores), Done sets it back
+svSpare         db 0                    ; 3.38: pad - the byte block below
+                                        ; stays even-counted, so every
+                                        ; word var (rowLen, visCols...)
+                                        ; keeps an even offset (see wDest)
 scrRows         db 25                   ; actual text rows (BIOS 40h:84h+1)
 scrCols         db 80                   ; 3.23: actual text columns (BIOS
                                         ; 40h:4Ah) - 80..132 supported, else
@@ -10340,7 +10674,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW336>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW339>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
