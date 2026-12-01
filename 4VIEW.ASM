@@ -1,5 +1,28 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.33 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.34 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.34 CLEANUP ROUND (twelfth pass; painters, pop-ups and helpers):
+;   - The twelfth pass re-read every painter (Draw, DrwHdr/DrwClr/
+;     DrwFrm, DrwCnt, DrwBar, DrwSt, PaintStat, WrCntRow, ScrUp,
+;     DrwUp1, DrwDn1, RingPaint, HexDraw), the pop-up family (PopUp,
+;     PopLine, PopAsk, AskPaint, SaveBox/RestBox/BoxTop/BoxBot/
+;     AdvRow), Init/LoadFirst/StatLoad, PrintFile, ShowInfo,
+;     DetectBinary, SetBm/GotoBm, MatchStr, U2A/U2A2/U2A32, Cpy/CpyN,
+;     HexB and the whole data zone (every dword/word/byte checked
+;     read-write live; the barNum/barDen scratches, rdHi, cfPos/
+;     cfLines, pop* state, ask* state all in active use). No further
+;     defects found.
+;   - CLEANUP (4 sites): "mov ax,vSeg / mov es,ax" and the Init
+;     svScr-save's "mov ax,vSeg / mov ds,ax" replaced by the direct
+;     "mov es,vSeg" / "mov ds,vSeg" - AX is dead after those loads
+;     (BoxTop/PopLine/BLKCP/AdvRow never read it), one byte less per
+;     site, and the idiom the 12 other video loads already use. The
+;     DrwUp1/DrwDn1 slide setups keep the AX form (they load BOTH ES
+;     and DS with it), and SaveBox keeps its CX loads (AX carries
+;     rowLen-4 across the loop).
+;   - Dead-code scanners still report nothing beyond the three
+;     intentional data symbols (ZPAD/BSSPAD, FILEEND stamp) and the
+;     BMEMTOP documentation marker.
 ;
 ; 3.33 FIX ROUND (eleventh pass; full audit of the reader engine):
 ;   - The eleventh pass re-read the hot machinery end to end: RdLine
@@ -3083,8 +3106,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.33
-VMIN        equ 33                       ; 3.33 FIX round; (3.30: VMIN
+VERMAJ      equ 3                       ; product version 3.34
+VMIN        equ 34                       ; 3.34 CLEANUP round; (3.30: VMIN
                                         ; rode the 3.28 value through the
                                         ; whole 3.29 round - the title
                                         ; bar, the F1 help and the About
@@ -3446,8 +3469,11 @@ SaveBox macro park
 ; PopUp's popLines+4 rides as its own ADD, byte-identical to the
 ; two original lines.
 RestBox macro cnt,inc
-        mov ax,vSeg
-        mov es,ax
+        mov es,vSeg                     ; 3.34: the direct form - AX is dead
+                                        ; after the old two-instruction load
+                                        ; (BLKCP and AdvRow never read it),
+                                        ; the same idiom the 12 other video
+                                        ; loads already use, one byte less
         mov di,popOff
         mov si,offset popSave
         mov dx,cnt
@@ -4156,10 +4182,9 @@ Init proc
         mul cx                          ; AX = scrRows*rowLen (DX dead: svCurs
         mov cx,ax                       ; is already saved)
         push ds
-        mov ax,vSeg
-        mov ds,ax
-        xor si,si
-        mov di,offset svScr
+        mov ds,vSeg                     ; 3.34: the direct form - AX is dead
+        xor si,si                       ; after the load (the BLKCP below
+        mov di,offset svScr             ; never reads it), -1 byte
         BLKCP                           ; video page -> svScr (CX bytes)
         pop ds
 
@@ -8559,9 +8584,8 @@ PopUp proc uses bx cx dx si di bp
         SaveBox
         ; draw the window (ES=video). AH carries ATTR_POP through the
         ; whole draw: nothing clobbers AX any more (fix 33).
-        mov ax,vSeg
-        mov es,ax
-        mov di,popOff
+        mov es,vSeg                     ; 3.34: the direct form - BoxTop/
+        mov di,popOff                   ; PopLine never read AX, -1 byte
         BoxTop
         xor si,si                       ; blank row
         call PopLine
@@ -8823,9 +8847,8 @@ PopAsk proc uses bx dx si di bp
         .endif
         mov dx,4
         SaveBox si                      ; fix 173: the prompt pointer rides the loop
-        mov ax,vSeg
-        mov es,ax
-        mov di,popOff
+        mov es,vSeg                     ; 3.34: the direct form - BoxTop and
+        mov di,popOff                   ; the row paints never read AX, -1 byte
         BoxTop
         mov ah,ATTR_POP
         mov al,0BAh
@@ -10173,7 +10196,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW333>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW334>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
