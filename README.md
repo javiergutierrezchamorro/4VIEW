@@ -4,6 +4,9 @@ Turbo Vision–style text viewer for DOS, written in assembly (ASMC).
 
 Fast, small, and careful with the machine state: keyboard rate, Ctrl+C flag, BIOS break latch, screen, cursor and mouse are restored on exit.
 
+<img width="720" height="400" alt="image" src="https://github.com/user-attachments/assets/df6a9b91-39a2-4833-9c47-f625cf2c6922" />
+
+
 ## Features
 
 - **Large files** — 32-bit line and file positions; works well past 64 KB
