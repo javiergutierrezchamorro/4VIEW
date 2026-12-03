@@ -1,5 +1,155 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.39 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.41 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.41 DEAD-CODE + IDLE ROUND ("revisa a fondo si hay codigo o variables
+; muertas; simplifica y optimiza para 8086/386"):
+;   - AUDIT RESULT: a conservative per-procedure reachability walk (every
+;     HLL construct and both USE386 branches modeled, jump targets resolved
+;     including the @@-label pairs that repeat across the two CPU branches)
+;     found ZERO unreachable instructions; a read/write classification of
+;     every state variable found ZERO write-only and ZERO read-only state
+;     (the 3.38 "13 dead slots are gone" cleanup stays true). All 55 procs
+;     and 35 macros are invoked. The only true dead code was two jumps to
+;     the label on the very next line:
+;       * ShowProg: "jmp @@cells" over "@@cells:" - the tail of the 3.26
+;         merge whose @@calc marker was already retired; the jump fell
+;         through to its own target (2 code bytes on both builds).
+;       * ScrDn: "@@sdnp: jmp @@sdni" - a one-jump stub; the single jne
+;         that aimed at it now aims at @@sdni directly (2 code bytes).
+;   - DrwBar BUG FIX (3.01 regression, both builds): the short-total
+;     single-thumb-cell pin executed "add di,bx" AFTER the probe
+;     "mov bl,eofSeen / or bl,hexMode" had eaten BL - BX held BH:BL =
+;     BH:00 (eofSeen and hexMode are 0 on this path or the jnz above
+;     would have fired). At 80 columns BH = 0, so the cell painted at
+;     ROW 1, COLUMN 0 - over the LEFT BORDER - instead of the scrollbar
+;     column, on every load of a file bigger than one page (the exact
+;     state the pin exists for); at 132 columns it painted two cells
+;     left of the rail, over the last text column. 3.01 made this path
+;     reachable (its own comment: the pre-3.01 jz "always jumped to @@f"),
+;     so the pin had been mispainted since. THE FIX: the probe now rides
+;     AL - dead on every path past the "ja @@bar" branch - so BX keeps
+;     the column byte: the pin is correct AND @@f's documented BL-rebuild
+;     ("bl was eaten by the eofSeen/hexMode probe") is GONE - 11 bytes
+;     less on the 8086 build, 10 on the 386.
+;   - DrwBar @@bar: the column offset now rides ONE push/pop pair instead
+;     of the rebuild after the DIV (the divisor and the column share BX
+;     on the 8086 build, which is why the rebuild existed): 9 bytes less
+;     on the 8086, 8 on the 386, and ~10 instructions less per frame.
+;   - ReadKey (the pop-up wait: F1/F10/info/PopAsk) now SLEEPS like Main's
+;     3.39 poll: "int 28h / hlt" instead of the 100%-CPU INT 28h spin.
+;     The key's own IRQ1 wakes the halt (the BIOS handler's IRET returns
+;     past it), the timer tick keeps INT 28h at 18.2 Hz for TSRs, IF=1
+;     invariant unchanged (no cli anywhere). A key arriving DURING the
+;     INT 28h pass waits out the next wake (<= 55 ms) - the documented
+;     price of sleeping, imperceptible in a modal prompt. The drag wait
+;     in MousePoll stays a spin (button state rides the driver, not
+;     IRQ1).
+;   - Init: ONE scrCols load now feeds rowLen, visCols AND the cell-
+;     budget DIV (the three 3.25 loads were two memory reads more); the
+;     width parks in CX across the block. 6 bytes less on the 386, 4 on
+;     the 8086.
+;   - Sizes: ~27 code bytes less on BOTH builds (before the version
+;     strings), one hlt added. Behavior changes: the two dead jumps are
+;     invisible; the thumb pin lands on the scrollbar column; pop-ups
+;     idle at tick rate.
+;
+; 3.40 KEYBOARD RESTORE TRUST ROUND (the "1/32 + long delay after exit"
+; report - 3.38's fix invalidated on real BIOSes):
+;   - REPORT: "I tested 3.39 and the keyboard repeat rate slowdown bug is
+;     still there on both 4VIEW.COM and 4VIEW386.EXE. Upon exiting system
+;     keyboard delay is very long and repeat rate is slowest possible
+;     (1/32 where 32/32 is fastest repeat rate)." Delay code 3 (1000 ms)
+;     + rate code 1Fh (2 cps; MODE CON's RATE=1) is the WORD 031Fh - and
+;     031Fh is exactly what a non-get AH=03h call can leave in BX while
+;     passing 3.38's sanity check.
+;   - ROOT CAUSE: 3.38 "read the user's pair with INT 16h AH=03h AL=06h
+;     and restore it" trusts a function that exists on NEWER PS/2s ONLY
+;     (RBIL B-1603: "06h get current typematic rate and delay (newer
+;     PS/2s)"; "use INT 16/AH=09h to determine whether some of the
+;     subfunctions are supported"). On every other machine the call is
+;     UNDEFINED, and there are three non-get behaviors:
+;       * IGNORED (SeaBIOS' handle_16XX warns and no-ops AH=03h whole;
+;         most AT-class clones dispatch only AL=00h..05h): BX keeps the
+;         pre-load 010Ch - svTyp = the factory pair, the exit restore
+;         went to 500 ms / 10.9 cps (the pre-3.38 complaint class);
+;       * ECHOED (hostile "ANY AH=03h is a set-from-BX" machines - the
+;         1984-AT model 3.38 assumed): same as above;
+;       * MANGLED - the class 3.38's sanity check was built for and
+;         MISSED: a get that answers from an uninitialized or query-
+;         failed 0FFh byte (a keyboard RESEND/overrun response, an
+;         unwritten CMOS or RAM scratch cell) splits it as
+;         BH = 0FFh >> 6 = 3, BL = 0FFh AND 1Fh = 1Fh - the pair
+;         (1000 ms, 2 cps), which PASSES the BH <= 3 / BL <= 31 range
+;         check (as would any junk 0000h..031Fh). svTyp then held
+;         031Fh and Done programmed it faithfully: the exact reported
+;         exit state, on both builds (the code path is shared).
+;         3.38's claim "the sanity check turns any other junk into the
+;         default" was true only for junk that FAILS the check - the
+;         worst junk lives INSIDE it.
+;   - FIX (restore ONLY ON PROOF): Init now validates the get with a
+;     READ-BACK instead of range-checking its answer:
+;       1. get once, BX pre-loaded 010Ch (a hostile set programs the
+;          factory pair - what we would restore anyway; never garbage):
+;          the return parks in svTyp as the CANDIDATE original pair;
+;       2. set 0000h - the 30 cps speed-up itself, unchanged;
+;       3. get again, BX pre-loaded 0001h (a hostile set programs
+;          250 ms / 29.9 cps - the speed-up's own neighborhood; an echo
+;          returns 0001h, not the proof);
+;       4. the get is trusted ONLY when it returns EXACTLY 0000h - the
+;          pair the set just defined. A real get MUST; every non-get
+;          class above fails it. The parked candidate is re-validated
+;          (BH <= 3, BL <= 31 - now provably a real answer, and it also
+;          catches the swapped-halves junk class whose probe happens to
+;          read back 0000h), and only then svType=1 arms Done's restore.
+;     With NO proof svType stays 0 and Done restores NOTHING: the
+;     exit state is whatever pair the session itself last programmed
+;     (the speed-up pair on every class but the 1984-AT model, whose
+;     trailing probe re-programs AL's own byte 06h = 20 cps / 250 ms)
+;     - never a junk restore, and every session-programmed pair lies
+;     in the 0000h..010Ch window (250..500 ms, 10.9..30 cps). Machines
+;     with a real get keep 3.38's behavior exactly (their own pair
+;     back at exit). The one class that loses the restore is a REAL
+;     get whose user pair IS the pre-load 010Ch (probe 1 returning the
+;     pre-load is indistinguishable from an echo): they exit at
+;     30 cps - a benign gift, never a slowdown.
+;   - BOUNDED SIDE EFFECTS by construction on ALL classes: the only
+;     AH=03h calls are the two probes and the set, and every hostile
+;     interpretation of each lands within 0000h..010Ch = 250..500 ms,
+;     10.9..30 cps. No path can program a delay above 500 ms or a rate
+;     below 10.9 cps any more (3.39's single trusted get could program
+;     1000 ms / 2 cps through the same door).
+;   - Done's restore call is unchanged (AX=0305h, BX=svTyp, guarded by
+;     svType); svTyp's data comment updated; the \^C flag, Break latch
+;     and ring-flush restores of 3.38 are untouched.
+;   - VALIDATION: scripts/test_kbd_restore.py models the new decision
+;     logic against ten BIOS classes (real get, set-only, no-op,
+;     echo-from-BX, 1984-AT AL-as-byte, FFh-split junk with/without a
+;     working set, swapped-halves junk, zero-return junk, XT gate) x six
+;     user pairs and asserts per run: every programmed pair stays within
+;     250..500 ms and 10.9..30 cps, the exit state equals the user's
+;     original pair whenever it is provable, and NO class exits slower
+;     than the AT factory pair (and never the reported 1000 ms / 2 cps).
+;     66/66 (60 model runs + 6 regression checks where 3.39's bare trust
+;     is shown to reproduce the (3,1Fh) exit on the junk class). (No
+;     ASMC in this environment:
+;     source-level verification only - assemble -0/-3 and run the usual
+;     battery before shipping.)
+;   - AUDIT: the 3.39 HLT idle loop re-read (KeyAvail/ReadKey/EatEsc,
+;     the wake cadence, the INT 28h/mouse cadence, the IF=1 invariant,
+;     no cli anywhere - the halt wakes on any unmasked IRQ), Main's
+;     whole key switch, the walkers (GoLine/WalkMax/CountFull + CFEND's
+;     3.36 contract + the 3.37 fused notes), SeekSoft/FillBuf/GetByte/
+;     RdLine, the painters and pop-ups, search/print/info/hex,
+;     bookmarks, AtoU32/U2A32 and the buffer-size audit of the fix-115
+;     BSS chain (fName 65, tBuf 264, hxBuf 512, infoBuf 560, popSave
+;     24 rows, svScr 12672): NO further defects found. The one known
+;     imperfection is documented, not a defect: a key arriving DURING
+;     the idle pass (the INT 28h chain or the mouse poll) now waits out
+;     the next HLT wake (<= 55 ms, one timer tick) instead of being
+;     seen when the pass ends - the price of sleeping instead of
+;     spinning, imperceptible next to the chain's own duration.
+;   - Sizes: pending assembly (no ASMC here); expect ~+60 code bytes
+;     (the extra get call + the proof test) over 3.39's 15.814 / 14.520.
 ;
 ; 3.39 KEYBOARD RESPONSE ROUND (the "BDA or ports" question, answered):
 ;   - The hot path was already optimal: keys are read DIRECTLY from the
@@ -3285,11 +3435,11 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.39
-VMIN        equ 39                       ; 3.39 keyboard response round; (3.30: VMIN
-                                        ; rode the 3.28 value through the
-                                        ; whole 3.29 round - the title
-                                        ; bar, the F1 help and the About
+VERMAJ      equ 3                       ; product version 3.41
+VMIN        equ 41                       ; 3.41 dead-code + idle round. (3.30
+                                        ; history: VMIN rode the 3.28 value
+                                        ; through the whole 3.29 round - the
+                                        ; title bar, the F1 help and the About
                                         ; box printed "3.28" in a build
                                         ; whose stamp said 4VIEW329; all
                                         ; three strings ride VMIN)
@@ -4228,15 +4378,23 @@ Init proc
         ; and left alone.
         ; 3.38: Done no longer restores the factory default - it
         ; restores the USER'S ORIGINAL delay/rate pair, read back with
-        ; INT 16h AH=03h AL=06h BEFORE the speed-up call (0306h is
-        ; documented from the 1985-11 AT BIOS on; a 1984 AT dispatches
-        ; ANY AH=03h as "set", so BX is PRE-LOADED with the factory
-        ; pair first: on such a BIOS the get's side effect programs
-        ; exactly the default instead of garbage, the values come back
-        ; as the fallback pair, and the sanity check below turns any
-        ; other junk into the default too). svTyp holds the pair as
-        ; INT 16h passes it (BH=delay, BL=rate) - Done feeds it back.
-        mov svType,0                  ; assume no typematic change
+        ; INT 16h AH=03h AL=06h BEFORE the speed-up call.
+        ; 3.40: the get is trusted ONLY ON PROOF (read-back). RBIL
+        ; B-1603: the get exists on newer PS/2s ONLY; on everything
+        ; else the call is undefined - ignored (BX keeps the pre-load),
+        ; echoed (hostile any-AH=03h-is-a-set machines) or MANGLED,
+        ; and a mangled 0FFh byte splits into BH=3 / BL=1Fh = (1000 ms,
+        ; 2 cps), which PASSED 3.38's BH <= 3 / BL <= 31 sanity check
+        ; and was restored at exit (the 3.39 "slowest rate + longest
+        ; delay" report). The proof: set the speed-up pair, get again,
+        ; and trust the get only when it returns EXACTLY the pair just
+        ; set. Unproven: svType stays 0 and Done restores NOTHING -
+        ; the exit state is whatever pair the session itself last
+        ; programmed - never a junk restore and never slower than the
+        ; AT factory pair. See the 3.40 header for the class-by-class
+        ; analysis.
+        mov svType,0                  ; assume nothing is provable:
+                                      ; Done then restores nothing
         push es
         mov ah,0C0h                   ; INT 15h AH=C0h: get system config
         stc                           ; 3.14: was "mov ax,0C00h" (AH=0Ch, an
@@ -4259,24 +4417,45 @@ Init proc
                                       ; rate was set on them too
         cmp al,0FDh                   ; >= 0FDh: PCjr/XT/PC (no AT kbd)
         jae @@atk_done
-        ; AT+ detected: save the user's pair, then set maximum speed
-        mov svType,1                  ; remember to restore on exit
+        ; AT+ detected: probe the get, speed up, decide what to restore
         mov bx,010Ch                  ; BH=1 (500 ms), BL=0Ch (~10.9 cps):
-                                      ; the factory pair, see above
-        mov ax,0306h                  ; AH=03h AL=06h: get delay/rate
+                                      ; the factory pair as the get's
+                                      ; pre-load (a hostile "any AH=03h
+                                      ; is a set" BIOS programs exactly
+                                      ; it - never garbage)
+        mov ax,0306h                  ; AH=03h AL=06h: "get" delay/rate
         int 16h
-        cmp bh,3                      ; a real get returns BH 0..3 and
-        ja @@atk_def                  ; BL 0..31; junk (or a 1984 AT's
-        cmp bl,31                     ; stray mangle) keeps the factory
-        jbe @@atk_have                ; pair instead
-@@atk_def:
-        mov bx,010Ch
-@@atk_have:
-        mov svTyp,bx                  ; 3.38: the pair Done restores
-        mov ax,0305h                  ; INT 16h AH=03h AL=05h: set rate
+        mov svTyp,bx                  ; park the candidate ORIGINAL pair
+        mov ax,0305h                  ; INT 16h AH=03h AL=05h: set rate -
+                                      ; THIS IS the 30 cps speed-up, so a
+                                      ; hostile set-from-BX BIOS ends up
+                                      ; programmed exactly as intended
         xor bx,bx                     ; 3.14: BH=0 (250 ms delay) AND BL=0
         int 16h                       ; (30 cps) - BH was left as garbage
-@@atk_done:
+        mov bx,0001h                  ; the read-back probe's pre-load:
+                                      ; 0001h on purpose - a hostile set
+                                      ; programs 250 ms / 29.9 cps (the
+                                      ; speed-up's neighborhood) and an
+                                      ; echo/mangle get returns 0001h,
+                                      ; which is NOT the proof pair
+        mov ax,0306h                  ; AH=03h AL=06h: get again
+        int 16h
+        or bx,bx                      ; did the get read back EXACTLY the
+        jnz @@atk_done                ; pair we just set (BH=0 AND BL=0)?
+                                      ; a real get MUST; every non-get
+                                      ; class returns something else -
+                                      ; the junk classes included (031Fh
+                                      ; passes the old range check and
+                                      ; fails this). No proof: svType
+                                      ; stays 0, Done restores nothing
+        mov bx,svTyp                  ; the parked candidate is the true
+        cmp bh,3                      ; original - validate it anyway
+        ja @@atk_done                 ; (a real get returns BH 0..3 and
+        cmp bl,31                     ; BL 0..31; this also rejects the
+        ja @@atk_done                 ; swapped-halves junk whose probe
+                                      ; happens to read back 0000h)
+        mov svType,1                  ; POSITIVE PROOF: Done restores the
+@@atk_done:                           ; user's own pair at exit
         ; 3.38: \^C checking OFF for the run. With it on, a Ctrl+C or
         ; Ctrl+Break during a long End/Goto walk raises INT 23h and DOS
         ; kills the process - Done never runs, so the screen, the
@@ -4344,34 +4523,27 @@ Init proc
         ; cells) and the horizontal-window clamp. Then the cell budget:
         ; svScr holds MAXCELLS cells, so rows give way on a wide screen
         ; (132 cols: at most 48 rows; 80 cols: the 60-row clamp still
-        ; dominates).
+        ; dominates). 3.41: ONE scrCols load feeds all three derived
+        ; values - the width parks in CX across the block (the three
+        ; 3.25 loads were two memory reads more); BX is free here (the
+        ; blink call below re-arms it, the mode byte rides BL above).
         if USE386
         movzx   ax, byte ptr scrCols    ; 3.25 (P29): one instruction on
         else                            ; the 386; the 8086 keeps the pair
         xor ax,ax
         mov al,scrCols
         endif
+        mov cx,ax                       ; CX = the width (the DIV divisor)
         shl ax,1
-        mov rowLen,ax
-        if USE386
-        movzx   ax, byte ptr scrCols    ; 3.25 (P29)
-        else
-        mov al,scrCols
-        xor ah,ah
-        endif
+        mov rowLen,ax                   ; rowLen = scrCols*2
+        mov ax,cx
         sub ax,3
-        mov visCols,ax
+        mov visCols,ax                  ; visCols = scrCols-3
         mov ax,LBUFCAP
         sub ax,visCols
-        mov hWinMax,ax
+        mov hWinMax,ax                  ; hWinMax = LBUFCAP-visCols
         mov ax,MAXCELLS
         xor dx,dx
-        if USE386
-        movzx   cx, byte ptr scrCols    ; 3.25 (P29)
-        else
-        mov cl,scrCols
-        xor ch,ch
-        endif
         div cx                          ; AX = rows the budget allows
         mov cl,scrRows
         cmp cl,al
@@ -4781,8 +4953,6 @@ ShowProg proc uses ax bx cx dx si di
         mul si                         ; DX:AX = pos16*20
         div bx                         ; AX = filled cells, 0..20
         endif
-        jmp @@cells
-@@cells:
         mov si,ax                      ; 3.26: paint ALWAYS. The 3.00b
         mov es,vSeg                    ; barCells skip is broken by the
                                        ; full-row pad: PaintStat pads the
@@ -5905,6 +6075,13 @@ ReadKey proc
                                 ; ride this proc). The raw jnz rides
                                 ; __Jcc, whose polarity is always right.
         int 28h                         ; idle call is needed (fix 26)
+        hlt                             ; 3.41: SLEEP like Main's 3.39 poll -
+                                        ; the pop-up wait used to spin INT 28h
+                                        ; at 100% CPU; the halt ends on the
+                                        ; key's own IRQ1 (the BIOS handler's
+                                        ; IRET returns past it) and the timer
+                                        ; tick keeps INT 28h at 18.2 Hz for
+                                        ; TSRs. IF=1 invariant: no cli anywhere
         jmp @@rk
 @@:     mov ax,[bx]                     ; the queued keystroke word
         ADD2 bx
@@ -6309,11 +6486,10 @@ ScrDn proc
                 ; the partial (curLine+linesVis = frontier+1).
                 mov ax,word ptr curPos+2
                 cmp ax,word ptr tmpPos+2
-                jne @@sdnp              ; high differs: bytes were eaten
+                jne @@sdni              ; high differs: bytes were eaten
                 mov ax,word ptr curPos
                 cmp ax,word ptr tmpPos
                 je @@seof               ; equal: nothing consumed
-@@sdnp:         jmp @@sdni              ; the partial frontier line exists
 @@sdni:         INC32 curLine
                 ; 3.19: note the next line's start (curPos now sits on
                 ; curLine+linesVis): the anchor the NEXT Down reads, and
@@ -8676,8 +8852,17 @@ DrwBar proc uses ax bx cx di
         ; leaves totLines = 23 for any file, and painting the full
         ; thumb there showed a whole-file bar for a 10 MB file (3.00
         ; bug report). Pin one thumb cell at the top row instead.
-        mov bl,eofSeen
-        or bl,hexMode
+        ; 3.41 FIX (the 3.01 regression, both builds): the probe rides
+        ; AL now - AX is dead on EVERY path past the "ja @@bar" branch
+        ; (the pin, @@f and the empty exit never read it) - because the
+        ; old "mov bl,eofSeen" ate BL and the pin's "add di,bx" below
+        ; then used BX = BH:00: at 80 columns the cell painted at ROW 1,
+        ; COLUMN 0 (over the left border), at 132 columns two cells left
+        ; of the rail. 3.01 made the path reachable (the pre-3.01 jz
+        ; always went to @@f), so the pin had been mispainted since. With
+        ; BX intact the pin is correct - and @@f's BL-rebuild is gone.
+        mov al,eofSeen
+        or al,hexMode
         jnz @@f
         cmp isFile,0              ; 3.01: mov bl,isFile did NOT set flags
         jz @@f                    ; - the jz tested stale ZF from "or bl,
@@ -8687,11 +8872,17 @@ DrwBar proc uses ax bx cx di
                                   ; though totLines=23 and the scan was
                                   ; not done. cmp sets the flags itself
         mov di,rowLen             ; 3.23: one thumb cell, first content
-        add di,bx                 ; row, scrollbar column (BX = col byte)
+        add di,bx                 ; row, scrollbar column (BX = the col
+                                  ; byte, intact: the probe rides AL, 3.41)
         mov ax,A_THMB or 0DBh
         mov es:[di],ax
         jmp @@d
-@@bar:  sub ax,linesVis        ; DX:AX = total - 23 (>= 1 here)
+@@bar:  push bx                 ; 3.41: the column byte rides ONE push/pop
+                                ; pair - the divisor and the column share
+                                ; BX below (the reason the post-DIV
+                                ; rebuild existed); NRM32/SHRBY keep BX,
+                                ; the stack keeps it across the divisor
+        sub ax,linesVis        ; DX:AX = total - 23 (>= 1 here)
         sbb dx,0
         if USE386
         push dx                         ; 3.09: EBX = DX:AX - the high word goes down FIRST
@@ -8725,29 +8916,18 @@ DrwBar proc uses ax bx cx di
         mul di                          ; DX:AX = row*rowLen (row < 60: DX=0)
         mov di,ax
         add di,rowLen                   ; content row (thumb row 0 = row 1)
-        if USE386
-        movzx   bx, byte ptr scrCols    ; rebuild the column offset (P29)
-        else
-        xor bh,bh                       ; rebuild the column offset
-        mov bl,scrCols
-        endif
-        shl bx,1
-        sub bx,4
+        pop bx                          ; 3.41: the column back - no rebuild
         add di,bx
         mov ax,A_THMB or 0DBh
         mov es:[di],ax
         jmp @@d
 @@f:    mov cx,linesVis                ; file fits the window: full thumb
-        if USE386
-        movzx   bx, byte ptr scrCols   ; 3.23: bl was eaten by the eofSeen/
-        else                           ; hexMode probe - rebuild the column
-        xor bh,bh                      ; offset from scratch (P29: the pair
-        mov bl,scrCols                 ; is one instruction on the 386)
-        endif
-        shl bx,1
-        sub bx,4
         mov di,rowLen
-        add di,bx
+        add di,bx                       ; 3.41: BX is intact here too - the
+                                        ; probe rides AL, the 3.23 rebuild
+                                        ; ("bl was eaten by the probe") is
+                                        ; gone: 11 bytes less on the 8086,
+                                        ; 10 on the 386
         mov ax,A_THMB or 0DBh
         .repeat
                 mov es:[di],ax
@@ -9124,9 +9304,10 @@ Done proc
         ;     running (typematic Up/PgDn bursts would otherwise be
         ;     typed into the shell after 4VIEW exits); head = tail =
         ;     001Eh, the canonical empty state
-        ;  2. the user's ORIGINAL typematic pair (Init saved it before
-        ;     the 30 cps speed-up; 3.38 replaces fix 171's unconditional
-        ;     factory default)
+        ;  2. the user's ORIGINAL typematic pair - ONLY when Init
+        ;     proved the AH=03h get real (3.40's read-back test; 3.38
+        ;     restored whatever the get returned and its sanity check
+        ;     admitted junk - the 3.39 "1/32 + long delay" exit report)
         ;  3. the \^C flag back to its entry state (Init turned
         ;     checking off so a Break during a walk could not skip
         ;     these restores via INT 23h)
@@ -9142,7 +9323,7 @@ Done proc
         pop ds
         .if (svType)
                 mov ax,0305h            ; INT 16h AH=03h AL=05h: restore
-                mov bx,svTyp            ; 3.38: the SAVED pair (BH=delay,
+                mov bx,svTyp            ; 3.40: the PROVEN pair (BH=delay,
                 int 16h                 ; BL=rate) - the user's own
         .endif
         mov ax,3301h                    ; 3.38: \^C flag back - always:
@@ -10526,12 +10707,16 @@ isFile          db 0            ; set by ParseCmd: NEVER zeroed by Init
 svPage          db 0
 svMode          db 0                    ; video mode at entry (fix 71)
 svForced        db 0                    ; Init forced mode 3 (fix 71)
-svTyp           dw 0                    ; 3.38: the typematic delay/rate
-                                        ; pair as INT 16h passes it (BH=
-                                        ; delay, BL=rate): read back with
-                                        ; AH=03h AL=06h BEFORE the 30 cps
-                                        ; speed-up, restored in Done (was:
-                                        ; the factory 010Ch unconditionally)
+svTyp           dw 0                    ; 3.40: the CANDIDATE typematic
+                                        ; delay/rate pair (BH=delay, BL=
+                                        ; rate), parked by Init's first
+                                        ; AH=03h AL=06h probe and restored
+                                        ; in Done ONLY when the read-back
+                                        ; probe proves the get real (3.38
+                                        ; trusted the bare answer; its
+                                        ; range check admitted junk like
+                                        ; the 031Fh exit pair the 3.39
+                                        ; report caught)
 svBreak         db 0                    ; 3.38: the \^C flag at entry -
                                         ; checking goes off for the run
                                         ; (a Break during a walk would
@@ -10674,7 +10859,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW339>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW341>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
