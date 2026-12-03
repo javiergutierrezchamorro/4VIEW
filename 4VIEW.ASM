@@ -1,5 +1,39 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.54 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.56 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.56 FULL PROJECT REVIEW:
+;   - AUDIT: no dead procs/macros; retired names (progSize, idleCnt,
+;     tailEnd, walkMode, liveLast, estDone, srSave2, wrapTop, barCells)
+;     exist only in history comments. State block fully live.
+;   - PERF 386: Goto landing cache->curPos dword; DrwDn1 hot bottom
+;     vPos->curPos dword. Completes the 3.53-3.54 dword sweep on the
+;     remaining scroll/land paths.
+;   - KEYBOARD 3.55 kept: KeyAvail/EatEsc DS=40h, Done mouse show,
+;     full exit restore (ring, typematic, ^C, Break, screen, cursor).
+;   - README.md added with features, keys, build, restore notes.
+;   - CLEANUP: stamp <4VIEW356>, VMIN=56.
+;
+;
+; 3.55 KEYBOARD PATH AUDIT (KeyAvail/EatEsc/ReadKey/coalesce/Done):
+;   - AUDIT: BIOS ring addressing (KeyAvail/EatEsc/ReadKey/End flush),
+;     typematic proof (Init 3.40 read-back) + Done restore of the proven
+;     pair only, ^C flag save/restore (INT 21h AH=33h), Break latch clear
+;     (0040:71 bit 7), ring flush at exit, HLT+INT 28h idle (Main +
+;     ReadKey) with labeled wake paths (SMARTPP P13), key-repeat coalesce
+;     (same-scan drain, one paint per burst), ESC abort EatEsc in walks.
+;     No logic defects. Exit paths all reach Done (Main ret, open error).
+;   - OPT (KeyAvail, EatEsc): switch from DS=0 / [bx+400h] to DS=0040h /
+;     [bx] - same physical cells, shorter encoding, one model with ReadKey.
+;     Hot path is the Main idle poll and the coalesce drain.
+;   - RESTORE (Done): after ring flush + typematic + ^C + Break latch +
+;     file close, SHOW the mouse (INT 33h AX=1) when mPres - Init showed
+;     it, paints hide/show around VRAM, exit must not leave the software
+;     cursor suppressed for the parent shell.
+;   - KEPT: typematic 30cps only after positive proof, HLT IF=1 invariant,
+;     coalesce same-scan only (other keys paint immediately), End ring
+;     flush (tail=head) so typematic End does not re-enter CountFull.
+;   - CLEANUP: stamp <4VIEW356>, VMIN=55.
+;
 ;
 ; 3.54 DWORD SWEEP + FULL AUDIT ROUND:
 ;   - AUDIT: SeekSoft (in-block/empty/hard+GET32), ScrUp/ScrDn note chains,
@@ -20,7 +54,7 @@
 ;     ADD2/SUB2, VPSTORE). SeekSoft AH=42h CF left unchecked (historical:
 ;     DOS accepts seeks to any offset within the volume; an error path
 ;     would add code for a case that does not arise on valid handles).
-;   - CLEANUP: stamp <4VIEW354>, VMIN=54.
+;   - CLEANUP: stamp <4VIEW356>, VMIN=54.
 ;
 ;
 ; 3.53 CLEANUP + 386 DWORD MICRO-OPTS ROUND (full source pass: errors,
@@ -47,7 +81,7 @@
 ;     -0 image unchanged in those blocks.
 ;   - KEPT: 3.52 End vPos low/high order, 3.51 SeekSoft GET32, 3.50
 ;     @@moved cCnt guard and @@upgo vcValid clear, 3.49 rescan watchdog.
-;   - CLEANUP: stamp <4VIEW354>, VMIN=53.
+;   - CLEANUP: stamp <4VIEW356>, VMIN=53.
 ;
 ;
 ; 3.52 END LAST-PAGE FIX ("Al hacer END no muestra el final del archivo.
@@ -90,7 +124,7 @@
 ;     defects found in the hot paths. bIdx after @@hard stays a low-word
 ;     sub (SEEKBACK <= 4096 always fits; two's complement is exact
 ;     across a single 64K boundary).
-;   - CLEANUP: version stamp <4VIEW354>, VMIN=51, title strings ride it.
+;   - CLEANUP: version stamp <4VIEW356>, VMIN=51, title strings ride it.
 ;
 ;
 ; 3.50 NAVIGATION HARDENING + CLEANUP ROUND ("revisa a fondo y corrige
@@ -3962,8 +3996,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.54
-VMIN        equ 54                       ; 3.54 dword sweep + audit (the 3.12
+VERMAJ      equ 3                       ; product version 3.56
+VMIN        equ 56                       ; 3.56 full review (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
                                         ; landing claim gated on curPos >=
@@ -4793,13 +4827,17 @@ endif
 ; VALUE in BX against that segment).
 ;------------------------------------------------------------------------------
 KeyAvail macro
+        ; 3.55: DS=0040h form (same as ReadKey). Shorter displacements
+        ; than the DS=0 / [bx+400h] encoding; one mental model for the
+        ; whole keyboard path. ZF=1 empty, ZF=0 key waits; AX = key word
+        ; at head (ASCII in AL, scan in AH), BX = head offset.
         push ds
-        xor ax,ax                       ; DS=0 (fix 151): segment 0040h
-        mov ds,ax                       ; is linear 0:0040h, so head and
-        mov bx,ds:[0041Ah]              ; tail are 0:041Ah / 0:041Ch -
-        mov ax,ds:[bx+0400h]            ; 3.04: BX = the head offset,
-        cmp bx,ds:[0041Ch]              ; AX = the key word it points at;
-        pop ds                          ; head == tail: buffer empty
+        mov ax,40h
+        mov ds,ax
+        mov bx,ds:[001Ah]               ; head
+        mov ax,[bx]                     ; key word (only meaningful if NZ)
+        cmp bx,ds:[001Ch]               ; head == tail: empty
+        pop ds
         endm
 
 ;------------------------------------------------------------------------------
@@ -4814,14 +4852,16 @@ KeyAvail macro
 ; whatever the head holds.
 ;------------------------------------------------------------------------------
 EatEsc  macro
+        ; 3.55: DS=0040h form (matches KeyAvail/ReadKey). Branchless
+        ; advance of the 16-word ring at 0040:001E..003D.
         push ds
-        xor ax,ax
+        mov ax,40h
         mov ds,ax
-        mov bx,ds:[0041Ah]              ; the head offset (001Eh..003Dh)
-        sub bx,001Eh-2                  ; head - 001Eh + 2: the next slot
-        and bx,01Fh                     ; wrap the 16-word ring, no branch
+        mov bx,ds:[001Ah]               ; head (001Eh..003Dh)
+        sub bx,001Eh-2                  ; head - 001Eh + 2: next slot
+        and bx,01Fh                     ; wrap, no branch
         add bx,001Eh
-        mov ds:[0041Ah],bx
+        mov ds:[001Ah],bx
         pop ds
         endm
 
@@ -6646,10 +6686,15 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                          sub si,linesVis
                                          and si,CACHE_MSK
                                          shl si,2
+                                         if USE386
+                                         mov eax,dword ptr cache[si] ; 3.56
+                                         mov dword ptr curPos,eax
+                                         else
                                          mov ax,word ptr cache[si]
                                          mov word ptr curPos,ax
                                          mov ax,word ptr cache[si+2]
                                          mov word ptr curPos+2,ax
+                                         endif
                                          .else
                                          CLR32 curPos ; the target fits the screen
                                          .endif
@@ -7936,10 +7981,15 @@ DrwDn1 proc
                         jne @@dn1x              ; walks alias the ring 64
                         cmp word ptr vTag[si+2],dx      ; lines apart
                         jne @@dn1x
+                        if USE386
+                        mov eax,dword ptr vPos[si] ; 3.56: dword bottom
+                        mov dword ptr curPos,eax
+                        else
                         mov ax,word ptr vPos[si]
                         mov word ptr curPos,ax
                         mov ax,word ptr vPos[si+2]
                         mov word ptr curPos+2,ax
+                        endif
                         call SeekSoft           ; usually inside the block
                         jmp @@dn1p
 @@dn1x:                 jmp @@cold              ; 3.20: stale slot: the cold
@@ -10485,6 +10535,15 @@ Done proc
                 mov ah,3Eh
                 int 21h
         .endif
+        ; 3.55: mouse back ON before exit. Init did AX=1 (show) when the
+        ; driver was present; the paint paths hide/show around VRAM writes
+        ; but a final AX=2 hide left the software cursor suppressed. Some
+        ; drivers (esp. older ones) only redraw on the next packet after
+        ; an explicit show - leave the session the way we found it.
+        .if (mPres)
+                mov ax,1
+                int 33h
+        .endif
         ret
 Done endp
 
@@ -12054,7 +12113,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW354>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW356>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
