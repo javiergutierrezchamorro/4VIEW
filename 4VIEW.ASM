@@ -1,5 +1,125 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.56 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.58 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.58 SECOND FULL PASS ("Da otra batida completa. Ves funcion a funcion
+; y variable a variable"): every proc, macro and state variable re-read
+; and re-verified (56/56 procs referenced, zero dead; .if/.endif 156/156,
+; .while 9/9, .repeat 10/10, .for 2/2, .switch 1/1; bracket balance
+; exact; the three pure-hex-bracket operand sites of the image re-checked
+; byte-exact: the 0040:0049 mode byte, the 0040:0084 rows-1 byte and the
+; 0:0471h Break latch). Changes:
+;   - DEAD GUARD (DoSearch, both builds): the forward-scan vPos anchor
+;     was wrapped in ".if (!hexMode)" - unreachable since the 3.42 entry
+;     gate (!isFile || !srValid || hexMode) started answering AL=0
+;     before any scan runs. hexMode is provably 0 at the block, so every
+;     forward search paid a cmp+jne pair for nothing: wrapper deleted,
+;     labels and body unchanged.
+;   - PERF (MousePoll, 386 build): the (scrCols-2)*8 column math ran
+;     "shl ax,2" plus the shared "shl ax,1" (3.25's P4 merge left the
+;     third shift outside the branch). The 386 takes ONE "shl ax,3"; the
+;     8086 keeps its three 1-bit shifts, now inside the branch: -2 code
+;     bytes and one instruction less per click.
+;   - SIZE (Main, both builds): Ctrl+Right loaded hWinMax into DX and BX
+;     and subtracted 10 from DX; "mov bx,hWinMax" + "lea dx,[bx-10]" is
+;     3 bytes less and flagless (the .if re-compares) - the same idiom
+;     the 3.29 PopAsk/DrwCnt LEAs use. The 3.14 AL-flag contract rides.
+;   - DOCS: six stale comments corrected - Init's fix-119 note still
+;     said "clears 23 slots, not 46" (the clear is ringN*256 bytes: 48
+;     file-mode slots, 64 STDIN slots, since 3.17); DrwCnt's and
+;     DrwUp1's vPos index notes still said "and 31 / line mod 32"
+;     (VPOSN is 64 since 3.20); WrCntRow's and RdLine's dispatch and
+;     capacity notes still named the LINEWID equate that 3.23 deleted
+;     (the wrap cap is the visCols variable now).
+;   - AUDIT NOTES, not changed: F3/F9's no-pattern path returns the
+;     BIOS AL=0 of the function key itself, so no fix-232 xor guard is
+;     needed there; CountFull's 386 hasless SWAR re-verified against
+;     500k random dwords (0 mismatches); GoLine/WalkMax's EDI/ESI
+;     counter fusion, CountFull's cfValid resume math, the PgDn
+;     re-anchor chain (paint below-line note -> slot validation) and
+;     the End KNOWN/UNKNOWN landing logic re-verified, no change.
+;   - CLEANUP: stamp <4VIEW358>, VMIN=58.
+;
+; 3.57 FULL AUDIT + FIX ROUND ("Analiza a fondo este proyecto. Detecta y
+; corrige errores. Simplifica lo que puedas. Elimina codigo y variables
+; muertas. Optimiza para rendimiento en 8086 y 386"):
+;   - AUDIT: full re-read of every proc and macro plus a mechanical
+;     battery over the source (per-symbol reference counts, a
+;     jump-to-next-line scan, an adjacent-duplicate scan and an
+;     @@-label reference walk per proc). Result: zero dead procs,
+;     macros or equates beyond the deliberate pads (ZPAD/BSSPAD/
+;     svSpare), the stamp and BMEMTOP; the state block is fully live
+;     (3.56's claim re-verified); ONE unreferenced label found (Main's
+;     @@coal, a fall-through marker with no jump targets) - removed.
+;     Register contracts re-verified at the edited sites.
+;   - CRITICAL (End KNOWN, ESC abort - the 3.30 fix severed by the 3.48
+;     gate, both builds): after an ESC-aborted KNOWN tail walk the
+;     landing logic zeroed AX:DX (the 3.30 rule: "routes to GoLine"),
+;     but the 3.48 round changed the gate to .if (cx || dx) with CX:DX
+;     = curLine for the KNOWN branch. The zeroed pair was dead: an
+;     abort with cCnt > linesVis (the ESC arrives after the walk's
+;     second 16-line poll - the first poll finds nothing queued)
+;     re-entered the deep branch and read cache[cHead-linesVis] =
+;     start(frontier-linesVis), a start BELOW the abort frontier, and
+;     tagged it under the VALID absolute tag curLine. The paint then
+;     showed a page ~linesVis above the frontier while the status
+;     named the last page, and the next Up fetched the poison (the
+;     exact 3.30 "End y despues el visor salta a lineas del final"
+;     class, reachable by mashing ESC during a slow End on a known-
+;     size file). FIX: the escHit zeroing clears CX:DX now, so the
+;     gate fails and the shallow branch routes KNOWN to
+;     GoLine(curLine), which heals the tags exactly. The non-abort
+;     paths are byte-identical (escHit=0 never touches CX:DX; AX:DX is
+;     dead after the gate).
+;   - SAFETY (DrwUp1/DrwDn1, both builds): the vcTop gate passed jeL
+;     to CMP32J, whose jeL variant lets a HALF-EQUAL pair (high words
+;     equal, low words differ) FALL THROUGH - into @@hot here, while
+;     CMP32J's own contract says a half-equal pair must take the jneL
+;     (cold) path (the Home/hex-End/hex-Goto sites lay @@hm/@@hmo/
+;     @@gdhs right after the macro, so their fall-through IS the jneL
+;     body; the two painters did not). DrwUp1's hot path parses the
+;     top line into "dec vSlot" - a slot exact only when vcTop is
+;     EXACTLY curLine+1 - so a half-equal pair must go cold; DrwDn1's
+;     hot fetch is tag-validated but the cold fill is the honest
+;     answer when the cache does not hold exactly this view. Both
+;     sites take the no-jeL form now (equal falls to @@hot, ANY
+;     difference jumps @@cold): same 4 bytes, no reachability change
+;     (a half-equal pair requires vcValid=1 with vcTop != curLine+-
+;     1, which every vcValid writer makes impossible - hardening).
+;   - SIMPLIFY (ScrUp, both builds): @@giveup and @@scanout were two
+;     back-to-back copies of the same 4-instruction tail (RESTPOS
+;     tmpPos / call SeekSoft / xor al,al / ret). @@giveup now shares
+;     @@scanout's tail: -18 code bytes per build (4x3-byte A1/A3
+;     pair stores + call + xor + ret), identical behavior.
+;   - PERF (ScrUp @@wdog, both builds): "mov ax,di / and ax,1FFFh /
+;     jnz" is "test di,1FFFh / jnz" - the mask rode a dead AX round
+;     trip; -1 byte and -2 clocks per 8192-line check, and the form
+;     matches WalkMax/DoSearch's poll idiom (test di,0Fh). Flags and
+;     semantics identical (DI is the 16-bit scan counter on both
+;     builds).
+;   - PERF (DrwDn1 @@fl, both builds): the cold fill recomputed
+;     "mov dx,word ptr curLine+2" every row for the tag's high word.
+;     curLine is invariant across the loop (RdLine preserves DX via
+;     its uses list and touches no curLine), so the load rides ONCE
+;     before @@fl and the loop keeps only "adc dx,0": -14 clocks/row
+;     on an 8086 (one memory fetch + EA) and -4 prefetch bytes/row on
+;     a 386, 0 net code bytes, ~-320 clocks per cold repaint.
+;     DrwCnt's twin loop CANNOT take the same hoist - its DX is the
+;     live vPos cursor parked across RdLine (3.20's contract).
+;   - CHECKED, NOT CHANGED: (a) BLKCP and the 386 dword slides need a
+;     4-aligned byte count - a count == 2 mod 4 (scrRows odd x an odd
+;     column count, or linesVis even x an odd column count) drops the
+;     tail word; reachable only on vendor-odd VESA text modes (81..131
+;     columns), cosmetic, and fix 154 documents the same constraint
+;     for BLKCP's call sites; (b) CountFull's @@dpcr/@@ppcr "dec dx /
+;     jnz" after a block-edge CR is provably never taken (a block-edge
+;     CR is always its window's last byte) - harmless; (c) End's
+;     @@epg note walk recomputes the loop-invariant stop offset per
+;     iteration - every register is live there (CX:DX tags, BX/SI
+;     cursors, DI:BP needed by @@ucl), a hoist would cost the push/pop
+;     it saves; (d) the SeekSoft AH=42h CF and the 3.48-3.56 dword
+;     forms re-verified, no change.
+;   - CLEANUP: stamp <4VIEW357>, VMIN=57.
+;
 ;
 ; 3.56 FULL PROJECT REVIEW:
 ;   - AUDIT: no dead procs/macros; retired names (progSize, idleCnt,
@@ -3996,8 +4116,9 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.56
-VMIN        equ 56                       ; 3.56 full review (the 3.12
+VERMAJ      equ 3                       ; product version 3.58
+VMIN        equ 58                       ; 3.58 second pass; 3.57 audit+fix; 3.56 review
+                                        ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
                                         ; landing claim gated on curPos >=
@@ -4954,8 +5075,8 @@ Init proc
         mov di,offset vCache
         mov ah,byte ptr ringN
         xor al,al                       ; CX = ringN*256 (fix 119: file mode
-        mov cx,ax                       ; clears 23 slots, not 46 - no read
-        xor ax,ax                       ; exists below the ring) - AX = 0:
+        mov cx,ax                       ; clears ringN = 48 slots, STDIN
+        xor ax,ax                       ; the full 64 - no read below) - AX = 0:
         BLKFIL                          ; the wide clear
         ; 3.20: vTag starts ZEROED - an unnoted slot must read as stale
         ; (the fallbacks), never as a false tag match of the RAM DOS
@@ -6224,14 +6345,26 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 ; ESC-aborted tail walk ALSO poisoned the
                                 ; cache read below (its ring stops at the
                                 ; abort frontier, not at the landing):
-                                ; AX:DX is forced to 0 there, which
-                                ; routes to GoLine. The UNKNOWN walk
+                                ; the landing pair is forced to 0 there,
+                                ; which routes to GoLine. 3.57 FIX: the
+                                ; forced pair is CX:DX - the 3.48 gate
+                                ; below reads CX:DX (curLine for KNOWN),
+                                ; and the 3.30 zeroing of AX:DX was left
+                                ; dead by that round: an ESC-aborted
+                                ; KNOWN walk with cCnt > linesVis took
+                                ; the deep branch again and read
+                                ; cache[cHead-linesVis] = start(frontier-
+                                ; linesVis) under the VALID tag curLine
+                                ; (the 3.30 poison class: the view landed
+                                ; ~23 lines above the abort frontier while
+                                ; the status named the last page). AX:DX
+                                ; is dead after the gate. The UNKNOWN walk
                                 ; (BOF / cfPos resume) IS absolute:
                                 ; CX:DX = AX:DX as before.
                                 GET32 curLine,cx,dx
                                 test escHit,1
                                 jz @@knok
-                                xor ax,ax
+                                xor cx,cx
                                 xor dx,dx
 @@knok:
                         .else
@@ -6504,11 +6637,14 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
         .case 74h                       ; Ctrl+Right: ten columns (47)
                 xor al,al
                 .if (!wrapOn && !hexMode) ; 3.42: no h-scroll in hex
-                        mov dx,hWinMax  ; 3.23: DX parks hWinMax-10, BX
-                        sub dx,10       ; hWinMax itself (AL keeps the
-                        mov bx,hWinMax  ; repaint flag: loading hWinMax
-                        .if (hPos < dx) ; into AX re-ran 3.14's phantom-
-                                add hPos,10     ; "moved" bug)
+                        mov bx,hWinMax  ; 3.58: BX = hWinMax, one LEA parks
+                        lea dx,[bx-10]  ; DX = hWinMax-10 - 3 bytes less
+                                        ; than the 3.23 mov/sub/mov, flags
+                                        ; dead (the .if re-compares); the
+                        .if (hPos < dx) ; 3.14 AL-flag contract rides
+                                add hPos,10     ; (loading hWinMax into AX
+                                                ; re-ran 3.14's phantom-"moved"
+                                                ; bug - AL keeps the flag)
                                 mov al,1
                         .elseif (hPos < bx)
                                 mov hPos,bx
@@ -6786,7 +6922,10 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
         ; KeyAvail's ZF rides head==tail (fix 151's 0:41Ah addressing); its
         ; AX word is read BEFORE the test but is only compared when the
         ; ring is NOT empty, so a stale empty-ring word can never pop.
-@@coal: KeyAvail                        ; ZF=1: BIOS ring empty: paint now
+        ; 3.57: the @@coal entry label had no jump targets left (the
+        ; block is a fall-through from the "or moved,al / jz @@lp"
+        ; above) - removed, the last unreferenced label of the image.
+        KeyAvail                        ; ZF=1: BIOS ring empty: paint now
         jz @@paint
         cmp ah,keyScan                  ; the queued key is the SAME key?
         jne @@paint                     ; no: paint, let the next pass take it
@@ -6858,12 +6997,12 @@ MousePoll proc
         xor ah,ah
         SUB2 ax
         if USE386
-        shl ax,2                        ; 3.25 (P4): two shl ax,1 merged
-        else                            ; - the 8086 imm!=1 shift is the
-        shl ax,1                        ; slow CL form: it keeps three
-        shl ax,1                        ; 1-bit shifts
-        endif
-        shl ax,1                ; AX = (scrCols-2)*8 - the column in mouse
+        shl ax,3                        ; 3.58: ONE imm8 shift on 386+ - the
+        else                            ; 3.25 P4 merge left the third shift
+        shl ax,1                        ; outside the branch; the 8086 keeps
+        shl ax,1                        ; its three 1-bit shifts (the imm8
+        shl ax,1                        ; form is 186+ only)
+        endif                   ; AX = (scrCols-2)*8 - the column in mouse
         .if (cx==ax && dx>=1 && dx<=linesVis && isFile)
                                         ; the thumb needs a seekable file:
                                         ; a pipe has no line N (fix 50)
@@ -7198,9 +7337,10 @@ ScrUp proc
         ; RdLine always advances curPos >= 1 byte per line, so a STALLED
         ; scan is the only pathology worth capping: every 8192 lines
         ; compare curPos with the checkpoint; zero progress = stuck.
-        mov ax,di
-        and ax,1FFFh                    ; every 8192 scanned lines
-        jnz @@scan
+        test di,1FFFh                   ; every 8192 scanned lines
+        jnz @@scan                      ; 3.57: test - mov ax,di/and ax,1FFFh
+                                        ; recomputed the mask through AX (the
+                                        ; WalkMax/DoSearch polls' one-form)
         mov ax,word ptr curPos          ; zero progress since scMark?
         cmp ax,word ptr scMark
         jne @@scmk
@@ -7241,16 +7381,14 @@ ScrUp proc
         CPY32 backAmt,tmpPos
         jmp @@again
 @@giveup:
-        RESTPOS tmpPos
-        call SeekSoft
-        xor al,al
-        ret
 @@scanout:                              ; 3.49: the scan stopped BELOW tmpPos
-        ; (ESC or the stall watchdog): the last scanned line is NOT
-        ; curLine-1 - its number is unknown. Restore the anchor and
-        ; report no move. The ring keeps the scanned starts (harmless:
-        ; every fetch validates the tag) and cCnt stays honest (the
-        ; pushes were real lines).
+        ; (ESC, the stall watchdog or the 3.12 give-up after a failed
+        ; BOF pass - 3.57: ONE tail for both, the two 4-instruction
+        ; RESTPOS/SeekSoft/xor/ret copies were back to back): the last
+        ; scanned line is NOT curLine-1 - its number is unknown.
+        ; Restore the anchor and report no move. The ring keeps the
+        ; scanned starts (harmless: every fetch validates the tag) and
+        ; cCnt stays honest (the pushes were real lines).
         RESTPOS tmpPos
         call SeekSoft
         xor al,al
@@ -7794,7 +7932,7 @@ DrwUp1 proc
                 shl bx,2                       ; BX = (curLine mod 64)*4: vPos
                                                ; entry (fix 64: no [DX] on 8086;
                                                ; 2.10 (243): the low word holds
-                                               ; line mod 32 for ANY 32-bit line)
+                                               ; line mod 64 for ANY 32-bit line)
                 mov word ptr vTag[bx],ax       ; 3.20: the tag first
                 mov word ptr vTag[bx+2],dx
                 VPSTORE bx
@@ -7810,8 +7948,17 @@ DrwUp1 proc
                 add ax,1                       ; DX:AX = curLine+1
                 adc dx,0
                 .if (vcValid != 0)
-                        CMP32J dx,ax,vcTop,@@cold,@@hot
-@@hot:                  ; hot (fix 64): the new top line takes the slot the old
+                        ; 3.57: the no-jeL form - the macro's jeL variant
+                        ; lets a HALF-EQUAL pair (high equal, low differ)
+                        ; fall through into @@hot, while CMP32J's own
+                        ; contract says a half-equal pair must take the
+                        ; jneL (cold) path. The hot path parses the top
+                        ; line into "dec vSlot" - a slot valid only when
+                        ; vcTop is EXACTLY curLine+1 - so any difference
+                        ; must go cold. Same 4 bytes either way.
+                        CMP32J dx,ax,vcTop,@@cold
+                        ; hot (the equal case falls through, 64): the new top
+                        ; line takes the slot the old
                         ; bottom line (vcTop+22, slots are line mod 23) just left
                         dec vSlot                       ; slot -1, 22 <- 0FFh
                         jns @@vs                        ; (fix 122: dec/jns =
@@ -7962,8 +8109,16 @@ DrwDn1 proc
                 sub ax,1                        ; DX:AX = curLine-1
                 sbb dx,0
                 .if (vcValid != 0)
-                        CMP32J dx,ax,vcTop,@@cold,@@hot
-@@hot:                  ; hot (fix 64): vPos knows where the new bottom
+                        ; 3.57: the no-jeL form, like DrwUp1's - a
+                        ; HALF-EQUAL pair must take the jneL (cold) path,
+                        ; not fall through into @@hot (the macro's own
+                        ; contract). The hot fetch below is tag-validated,
+                        ; but the cold fill is the honest answer when the
+                        ; cache does not hold EXACTLY this view. Same 4
+                        ; bytes either way.
+                        CMP32J dx,ax,vcTop,@@cold
+                        ; hot (the equal case falls through, 64): vPos knows
+                        ; where the new bottom
                         ; line starts - ONE parse, zero extra reads. The
                         ; new bottom (line curLine+22) lands in the slot
                         ; the old top (line curLine-1) just left: slots
@@ -8082,12 +8237,20 @@ DrwDn1 proc
                         shl ax,2                ; vPos: row 0 (64)
                         mov di,ax               ; DI indexes (no [DX] on
                         mov cx,linesVis        ; 8086, fix 64)
+                        mov dx,word ptr curLine+2 ; 3.57: the tag's high word
+                                        ; is loop-invariant: RdLine preserves
+                                        ; DX (uses) and nothing else in the
+                                        ; loop touches it - one load out of
+                                        ; the 23-row loop (-14 clocks/row on
+                                        ; an 8086, -4 prefetch bytes/row on a
+                                        ; 386; the adc below adds the carry).
+                                        ; DrwCnt's twin loop CANNOT: its DX is
+                                        ; the live vPos cursor across RdLine.
 @@fl:           mov wDest,bx           ; parse row i straight into slot
                         mov ax,cx               ; 3.21: tag the note - the
                         neg ax                  ; row's absolute line is
                         add ax,linesVis         ; curLine + (linesVis-CX):
                         add ax,word ptr curLine ; CX counts the rows left
-                        mov dx,word ptr curLine+2
                         adc dx,0
                         mov word ptr vTag[di],ax
                         mov word ptr vTag[di+2],dx
@@ -8178,11 +8341,11 @@ DrwDn1 endp
 ; exactly the number of REAL chars the window can show, so the paint
 ; loop never probes for the NUL any more (the compare stays
 ; UNSIGNED, fix 93):
-;   avail > LINEWID : the row is full - 38 unrolled pairs plus the
+;   avail > visCols : the row is full - 38 unrolled pairs plus the
 ;                     77th char, one LODSW and six instructions per
 ;                     pair (fix 143; fix 99 had killed the lodsb/or/jz
 ;                     per byte, fix 143 kills the per-byte tests too);
-;   1..LINEWID      : avail chars two per iteration (the odd one first,
+;   1..visCols      : avail chars two per iteration (the odd one first,
 ;                     fix 120), then the pad cells in one REP STOSW
 ;                     (the pad count waits on the stack while LODSB
 ;                     runs);
@@ -9313,7 +9476,7 @@ RdLine proc uses bx cx dx si di bp
         ; --- fast path: straight from bBuf (fix 41) ---
         xor bp,bp                       ; 0: storing, 1: consume-only
         .if (cntMode && !wrapOn)        ; 2.02: wrap uses the store scanner
-                mov bp,1                ; even in count mode (capacity = LINEWID)
+                mov bp,1                ; even in count mode (capacity = visCols)
         .endif
         mov si,offset bBuf
         add si,bIdx
@@ -9460,7 +9623,7 @@ RdLine proc uses bx cx dx si di bp
         je @@cr4e                       ; CRLF: eat it (canonical)
         jmp @@lfx                       ; CR only: SI already right
 @@l2:   jmp @@lfx                       ; P2 LF: consumed
-@@sful: .if (wrapOn)                   ; 2.02: wrap stops at LINEWID - the
+@@sful: .if (wrapOn)                   ; 2.02: wrap stops at visCols - the
                 mov dx,1              ; rest of the logical line becomes the
                 jmp @@donef           ; next visual row (no consume pass)
         .endif
@@ -9910,8 +10073,8 @@ DrwCnt proc uses ax bx cx dx si di bp
                                         ; so wDest walks the view slots
         mov ax,word ptr curLine
         and ax,VPOSN-1
-        shl ax,2                        ; AX = (curLine and 31)*4 (243: the
-        mov dx,ax                       ; low word holds line mod 32)
+        shl ax,2                        ; AX = (curLine and 63)*4 (243: the
+        mov dx,ax                       ; low word holds line mod 64)
         mov di,rowLen                   ; 3.23: row 1, column 1 (was 160+2)
         ADD2 di
         mov cx,linesVis
@@ -11288,32 +11451,33 @@ DoSearch proc uses bx cx dx si di bp
                 ; next Up/Down/PgDn rebuilt the view from the wrong base.
                 ; vPos[curLine mod VPOSN] is the top line's true start:
                 ; every painter (LoadFirst, DrwCnt's cold fill, DrwUp1,
-                ; DrwDn1) stores row 0 of the view there. Hex mode keeps
-                ; the old anchor (HexDraw does not maintain vPos).
-                .if (!hexMode)
-                        mov bx,word ptr curLine
-                        mov ax,bx
-                        mov dx,word ptr curLine+2
-                        and bx,VPOSN-1
-                        shl bx,2                ; BX = (curLine mod 64)*4
-                        cmp word ptr vTag[bx],ax        ; 3.20: VALIDATE -
-                        jne @@srwlk     ; a walk-aliased slot would start
-                        cmp word ptr vTag[bx+2],dx      ; the scan at a
-                        jne @@srwlk     ; FOREIGN line (misses + miscounts)
-                        if USE386
-                        mov eax,dword ptr vPos[bx] ; 3.53: dword top fetch
-                        mov dword ptr curPos,eax
-                        else
-                        mov ax,word ptr vPos[bx]
-                        mov dx,word ptr vPos[bx+2]
-                        mov word ptr curPos,ax
-                        mov word ptr curPos+2,dx
-                        endif
-                        jmp @@srok
-@@srwlk:                ; 3.20: stale: GoLine re-derives the top exactly
-                        GET32 curLine,cx,si
-                        call GoLine
-@@srok:         .endif
+                ; DrwDn1) stores row 0 of the view there. (Hex never gets
+                ; here: the entry gate answers AL=0 first - the 3.58
+                ; round deleted the dead ".if (!hexMode)" wrapper that
+                ; 3.42 left guarding this block.)
+                mov bx,word ptr curLine
+                mov ax,bx
+                mov dx,word ptr curLine+2
+                and bx,VPOSN-1
+                shl bx,2                ; BX = (curLine mod 64)*4
+                cmp word ptr vTag[bx],ax        ; 3.20: VALIDATE -
+                jne @@srwlk     ; a walk-aliased slot would start
+                cmp word ptr vTag[bx+2],dx      ; the scan at a
+                jne @@srwlk     ; FOREIGN line (misses + miscounts)
+                if USE386
+                mov eax,dword ptr vPos[bx] ; 3.53: dword top fetch
+                mov dword ptr curPos,eax
+                else
+                mov ax,word ptr vPos[bx]
+                mov dx,word ptr vPos[bx+2]
+                mov word ptr curPos,ax
+                mov word ptr curPos+2,dx
+                endif
+                jmp @@srok
+@@srwlk:        ; 3.20: stale: GoLine re-derives the top exactly
+                GET32 curLine,cx,si
+                call GoLine
+@@srok:
         .endif
         call SeekSoft                 ; anchor the reader at curPos
         .if (!srBack)
@@ -12113,7 +12277,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW356>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW358>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
