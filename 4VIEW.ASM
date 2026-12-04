@@ -1,5 +1,100 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.63 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.65 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.65 REGRESSION FIX ("Revisa el codigo a fondo. Ahora cuando haces End,
+; empieza a cargar y cuando esta a punto de llegar al final se cuelga"):
+;   - CRITICAL (End's landing note walk, both builds, every End whose walk
+;     proved more than linesVis lines - i.e. virtually every End press):
+;     the 3.64 "PERF" bullet moved the @@epg note loop's stop offset ABOVE
+;     the loop on the argument that its VALUE was loop-invariant. The value
+;     was invariant; the REGISTER was not. AX is the loop body's only
+;     scratch - the first iteration's "mov ax,word ptr cache[si]" destroyed
+;     the parked stop, and from iteration 2 on the loop-top
+;     "cmp si,ax" compared the ring index against a cache file-offset
+;     word (never equal): the walk spun the 64-entry ring forever, writing
+;     vPos/vTag in an endless sweep. The load finished, the landing never
+;     came - the reported freeze "a punto de llegar al final". The whole
+;     note walk is ~48 iterations of pure memory traffic: the freeze looked
+;     exactly like the load still running. FIX: the loop-top recompute is
+;     back (the 3.63 shape every path had already proved). A register
+;     budget re-derivation shows NO hoist was possible here: AX/BX/CX:DX/SI
+;     all walk the loop, DI:BP feed the finalize below, BL is parked on
+;     the stack - and the tempting "compare the climbing tag against
+;     curLine" is WRONG for the UNKNOWN walk (the curLine VARIABLE still
+;     holds the pre-End view at loop time; only CX holds the landing).
+;     Cost: ~39 clocks x up to ~48 noted lines per End, noise next to the
+;     file walk that precedes it. Lesson recorded for the next sweep: a
+;     value is loop-invariant only if some REGISTER survives the body
+;     holding it; here none does.
+;
+; 3.64 FULL RE-REVIEW ("Revisa a fondo todo el codigo completo una vez
+; mas. No te centres solo en cambios. Haz todo: 1 corrige errores,
+; 2 simplifica todo lo que puedas, 3 elimina codigo/variables muertas,
+; 4 optimiza para rendimiento"): the whole 12.7K-line source was re-read
+; function by function and variable by variable from scratch (not as a
+; diff of 3.63 - every proc, macro and data byte got a fresh look).
+; The audit battery (audit_364.py) swept mov reg,0 sites, movzx
+; candidates, if/endif nesting, redundant stores after Cpy, rIdx wrap
+; shapes, loop-invariant recomputation and the label census; the manual
+; pass re-derived every 32-bit compare, DIV-guard, ring wrap and push/pop
+; order in the file. NO BUG WAS FOUND in the 3.63 code paths themselves
+; (the MAPROW #DE bound, the HEXROWS ceil form, the WrCntRow pad/full
+; register contract, RdLine's BP flag vs the EBP dword park, the
+; DrwUp1/DrwDn1 dword-count rounding at odd column widths and the End
+; note-walk bounds were all re-derived - each is sound); the round's
+; work is simplification and dead-work removal:
+;   - SIMPLIFY (the POS2CUR macro, 14 sites / 15 if USE386 blocks, both
+;     builds): the fix-124
+;     macro family had every direction covered EXCEPT the one the code
+;     wrote most - fetching a vPos/cache ring entry INTO curPos. The
+;     hand-written if USE386 blocks (Main's PgDn re-anchor, ScrUp's hot
+;     path + top fetch + ring pop, ScrDn's frontier and top fetches,
+;     DrwDn1's bottom and top fetches, DrwCnt's self-heal, DoSearch's top
+;     fetch, End's two cache reads, Goto's cache read, GoLine's warm
+;     fetch - in both CPU branches) collapse onto ONE macro; IFIDNI picks
+;     the AX-scratch order where the 8086 needs the low word stored
+;     first, an optional lowfirst replays the two DX sites with the same
+;     shape, so EVERY expansion is byte-identical to the block it
+;     replaces. End's landing-top store (the fifteenth fold) was a hand
+;     copy of VPSTORE's body - now the macro itself.
+;   - SIMPLIFY (5 dead stores): Cpy copies the NUL and parks DI ON it
+;     (fix 113), so the "mov byte ptr [di],0" after a Cpy rewrote a 0
+;     with a 0: StatLoad's dots, DrwSt's sKey tail and ShowInfo's File/Size
+;     mode lines dropped it (-4 bytes each, one memory write less per
+;     status repaint). FullPath's twin store stays: CpyN copies the
+;     length WITHOUT the NUL, there the store is the terminator.
+;   - SIMPLIFY (Init's geometry clamps): the below-80 arm and the
+;     past-132 arm of the column clamp shared ONE "mov al,80" - the
+;     duplicate store and its jmp are one flow now (-4 bytes); the row
+;     clamp merged the same way. DrwClr loads its fill value AFTER the
+;     MUL instead of pushing it across (-2 bytes).
+;   - SIMPLIFY (rIdx wrap): FillStdin and ScrDn wrapped rIdx with
+;     "cmp RSLOTS / jae / mov 0" - CachePos's "inc / and mask" idiom is
+;     3 bytes less per site and branchless on EVERY line (RSLOTS is a
+;     power of two; the ring discipline "line j = slot j mod RSLOTS" is
+;     untouched).
+;   - SMART.INC (1 site): MousePoll's column load "mov al,scrCols /
+;     xor ah,ah" was the one movzx candidate the 3.62/3.63 sweeps missed
+;     - movzx now, byte-identical on both builds (the 8086 keeps the
+;     same mov/xor pair, the 386 the same-size movzx).
+;   - PERF (End's note walk): the @@epg window-note loop recomputed the
+;     STOP offset (cHead-linesVis masked and shifted) on every iteration
+;     - it is loop-invariant, so the 4-instruction compute moves above
+;     the loop: up to ~48 iterations x ~20 clocks saved per End press on
+;     an 8086, one instruction stream shorter on the 386.
+;   - COMMENTS: RingPaint's header still said "ringN is 23 in file mode
+;     and 46 for STDIN" - the 3.17 ring fix made it LINES_VIS (48) /
+;     RSLOTS (64); ScrDn/DrwDn1's "mod 46" slot comments corrected too.
+;   - AUDITED, NOT CHANGED (the fresh pass's re-derivations): the slide
+;     loops' dword count rounds down to 4k bytes - the 2 missed bytes sit
+;     on the STATIC border cells of the first/last row for any odd-
+;     column mode, and the borders never move; HEXROWS keeps ADD/ADC
+;     (INC/ADC would read the AND's cleared CF); the paint pair loops
+;     keep LOOP on the 8086 (17 taken) and DEC/JNZ on the 386 (fix 134's
+;     measured split); the rail/frame .untilcxz loops stay (46 cycles
+;     per frame, the established decision); U2A/U2A32's SI stays in the
+;     uses list (the 8086 body needs it; a conditional proc line would
+;     trade 4 bytes for churn).
 ;
 ; 3.63 FULL RE-REVIEW ("Revisa a fondo todo el codigo otra vez: revisa
 ; todos los cambios aplicados - corrige errores, simplifica, elimina
@@ -4448,8 +4543,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.62
-VMIN        equ 63                       ; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
+VERMAJ      equ 3                       ; product version 3.65
+VMIN        equ 65                       ; 3.65 End-hang fix (3.64 hoist revert); 3.64 full fresh pass; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -4664,6 +4759,45 @@ VPSTORE macro reg
         mov word ptr vPos[reg],ax
         mov ax,word ptr curPos+2
         mov word ptr vPos[reg+2],ax
+        endif
+        endm
+
+;------------------------------------------------------------------------------
+; POS2CUR src, idx, hi [, lowfirst] - curPos = the dword ring entry at
+; src+idx (a vPos slot or a cache slot), the 3.64 fold of the FOURTEEN
+; hand-written fetch sites (FIFTEEN if USE386 blocks - GoLine's warm fetch
+; lives in both CPU branches; the fix-124 family's last uncovered
+; direction: SLOTPTR/VPSTORE write these rings, POS2CUR reads them). One
+; native dword move on the 386; the 8086 pair. hi is the high-word scratch
+; on the 8086: DX where the caller has it dead, AX where the macro must
+; store the low word first and reuse AX for the high. IFIDNI picks that
+; AX order; the optional lowfirst replays the two sites whose DX blocks
+; ALSO stored the low word before loading the high (DrwDn1's top fetch,
+; DrwCnt's self-heal) - every expansion then carries exactly the
+; instructions its 3.63 block carried, in the same order (byte-identical).
+; Clobbers AX (and hi when it is DX), flags dead.
+;------------------------------------------------------------------------------
+POS2CUR macro src, idx, hi, lowfirst
+        if USE386
+        mov eax,dword ptr src[idx]
+        mov dword ptr curPos,eax
+        else
+        mov ax,word ptr src[idx]
+        ifidni <hi>,<ax>
+        mov word ptr curPos,ax          ; AX is the high scratch too:
+        mov ax,word ptr src[idx+2]      ; store the low word FIRST
+        mov word ptr curPos+2,ax
+        else
+        ifnb <lowfirst>
+        mov word ptr curPos,ax          ; the site's own order: the low
+        mov hi,word ptr src[idx+2]      ; word stores before the high
+        mov word ptr curPos+2,hi        ; load (DrwDn1/DrwCnt)
+        else
+        mov hi,word ptr src[idx+2]
+        mov word ptr curPos,ax
+        mov word ptr curPos+2,hi
+        endif
+        endif
         endif
         endm
 
@@ -5533,24 +5667,23 @@ Init proc
         jb @@cols80                    ; SIGNED .if (fix 93's class) - a
         cmp al,132                     ; 128..132-column VESA text mode read
         jbe @@colsok                   ; as a negative byte and took the
-        mov al,80                      ; "< 80" arm, shrinking the
-        jmp @@colsok                   ; documented wide modes to 80; raw
-@@cols80:                              ; unsigned compares keep the exact
-        mov al,80                      ; 80..132 sanity window
-@@colsok:
-        mov scrCols,al
+@@cols80:                              ; "< 80" arm, shrinking the
+        mov al,80                      ; documented wide modes to 80; raw
+@@colsok:                              ; unsigned compares keep the exact
+        mov scrCols,al                 ; 80..132 sanity window. 3.64: the
+                                       ; below-80 arm and the past-132 arm
+                                       ; share ONE "mov al,80" - the
+                                       ; duplicate store and its jmp are gone
         mov al,es:[84h]                ; rows-1 (0 = 25-line, common on CGA)
         inc al
         cmp al,25                      ; 3.59: the same raw unsigned idiom
         jb @@rows25                    ; as the columns clamp - the SIGNED
         cmp al,60                      ; .if here was provably safe (61..127
         jbe @@rowsok                   ; is a positive byte past 60, 128..255
-        mov al,25                      ; reads negative below 25), so this
-        jmp @@rowsok                   ; one is uniformity, not a fix: one
-@@rows25:                              ; idiom for both geometry clamps
-        mov al,25
-@@rowsok:
-        mov scrRows,al
+@@rows25:                              ; reads negative below 25), so this
+        mov al,25                      ; one is uniformity, not a fix: one
+@@rowsok:                              ; idiom for both geometry clamps
+        mov scrRows,al                 ; (3.64: the same one-arm merge)
         .if (bl!=2 && bl!=3 && bl!=7)  ; not an 80-col text mode
                 mov ax,0003h
                 int 10h
@@ -5900,9 +6033,8 @@ StatLoad proc
         push ax                         ; stBuf (fix 139: 1.22 pushed the
         mov si,offset sDots             ; ABSOLUTE di and re-added stBuf
         call Cpy                        ; on both uses - SI landed inside
-        mov byte ptr [di],0             ; bBuf and the .while scanned the
-        call PaintStat                  ; stale file block for ~33 KB while
-        pop ax                          ; the stosw swept garbage over the
+        call PaintStat                  ; bBuf and the .while scanned the
+        pop ax                          ; stale file block for ~33 KB while
         mov si,offset stBuf            ; whole video page for the entire
         add si,ax                       ; load: the reported second-launch
         shl ax,1                       ; hang, both builds. Now the dots
@@ -6274,9 +6406,9 @@ FillStdin proc
                 mov wDest,offset lBuf
                 .break .if (!al)
                 inc rIdx
-                .if (rIdx >= RSLOTS)
-                        mov rIdx,0
-                .endif
+                and rIdx,RSLOTS-1       ; 3.64: CachePos's branchless wrap
+                                        ; (RSLOTS is a power of two) - the
+                                        ; cmp/jae/mov triple is gone
         .untilcxz
         ret
 FillStdin endp
@@ -6286,9 +6418,10 @@ FillStdin endp
 ; 56, split out of DrwCnt; fix 85: ONE buffer now): row i shows line
 ; curLine+i, which lives in slot (curLine+i) mod ringN (line j is slot
 ; j mod ringN by construction); the walk starts at slot curLine mod
-; ringN and wraps once. ringN is 23 in file mode (the view-cache slots,
-; the captured first view and Home included) and 46 for STDIN (the
-; scrollback ring) - DrwCnt picks this painter for both.
+; ringN and wraps once. ringN is the compile-time LINES_VIS (48) in file
+; mode (the view-cache slots, the captured first view and Home included
+; - the 3.17 FIX's constant) and RSLOTS (64) for STDIN (the scrollback
+; ring) - DrwCnt picks this painter for both.
 ;------------------------------------------------------------------------------
 RingPaint proc uses ax bx cx dx si di bp
         mov es,vSeg
@@ -6485,15 +6618,9 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                         jne @@pdwlk     ; a walk-aliased slot would make
                         cmp word ptr vTag[bx+2],dx      ; the cold fill
                         jne @@pdwlk     ; parse a FOREIGN top line
-                        if USE386
-                        mov eax,dword ptr vPos[bx] ; 3.54: dword top fetch
-                        mov dword ptr curPos,eax
-                        else
-                        mov ax,word ptr vPos[bx]
-                        mov dx,word ptr vPos[bx+2]
-                        mov word ptr curPos,ax
-                        mov word ptr curPos+2,dx
-                        endif
+                        POS2CUR vPos,bx,dx      ; 3.64: the fold (3.54's
+                                                ; dword top fetch, both
+                                                ; builds' expansions kept)
                         jmp @@pdrd
 @@pdwlk:                ; 3.20: stale: GoLine re-derives the top exactly
                         ; (CX is free: the PgDn loop ended)
@@ -6743,15 +6870,10 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 sub si,linesVis
                                 and si,CACHE_MSK
                                 shl si,2
-                                if USE386
-                                mov eax,dword ptr cache[si] ; 3.53: dword load
-                                mov dword ptr curPos,eax
-                                else
-                                mov ax,word ptr cache[si]
-                                mov word ptr curPos,ax
-                                mov ax,word ptr cache[si+2]
-                                mov word ptr curPos+2,ax
-                                endif
+                                POS2CUR cache,si,ax     ; 3.64: the fold
+                                                        ; (3.53's dword
+                                                        ; load; AX was the
+                                                        ; 8086 high scratch)
                                 mov bx,cx               ; 3.48: note the landing
                                 and bx,VPOSN-1          ; top too: the next PgDn's
                                 shl bx,2                ; re-anchor validates it
@@ -6760,15 +6882,9 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 ; the 8086 path; writing AX into vPos[bx] put
                                 ; hi in the low half and the paint after End
                                 ; snapped to BOF). 3.53: 386 uses one dword.
-                                if USE386
-                                mov eax,dword ptr curPos
-                                mov dword ptr vPos[bx],eax
-                                else
-                                mov ax,word ptr curPos
-                                mov word ptr vPos[bx],ax
-                                mov ax,word ptr curPos+2
-                                mov word ptr vPos[bx+2],ax
-                                endif
+                                VPSTORE bx              ; 3.64: the fold - this
+                                                        ; was the one hand-
+                                                        ; written VPSTORE copy
                                 mov word ptr vTag[bx],cx
                                 mov word ptr vTag[bx+2],dx
                                 ; 3.48 (the "PgUp hace parones en modo
@@ -6816,6 +6932,18 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 mov bx,cx
                                 and bx,VPOSN-1          ; BX = slot(T-N)*4
                                 shl bx,2
+                                ; 3.65 FIX: this stop must be recomputed
+                                ; EVERY pass - the 3.64 hoist parked it in AX
+                                ; and the body's "mov ax,cache[si]" ate it
+                                ; after one iteration (cmp si,ax matched
+                                ; nothing; the ring walk spun forever - the
+                                ; End hang). No free register exists to park
+                                ; it in (AX/BX/CX:DX/SI walk the loop, DI:BP
+                                ; feed the finalize below, BL is on the
+                                ; stack), so the 3.63 loop-top recompute
+                                ; stays: ~39 clocks x up to ~48 lines per
+                                ; End, noise next to the walk that precedes
+                                ; it.
 @@epg:                          mov ax,cHead            ; the stop = the landing
                                 sub ax,linesVis         ; top's entry: exactly N
                                 and ax,CACHE_MSK        ; steps, no pre-walk entry
@@ -6878,10 +7006,9 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 sub si,cCnt             ; the walk's first entry
                                 and si,CACHE_MSK        ; (line 0: CountFull and
                                 shl si,2                ; WalkMax start at BOF)
-                                mov ax,word ptr cache[si]
-                                mov word ptr curPos,ax
-                                mov ax,word ptr cache[si+2]
-                                mov word ptr curPos+2,ax
+                                POS2CUR cache,si,ax     ; 3.64: the fold (the
+                                                        ; pair fetch; AX was
+                                                        ; the high scratch)
                                 .endif
                         .endif
                         pop bx                          ; BL = was known
@@ -7171,15 +7298,9 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                          sub si,linesVis
                                          and si,CACHE_MSK
                                          shl si,2
-                                         if USE386
-                                         mov eax,dword ptr cache[si] ; 3.56
-                                         mov dword ptr curPos,eax
-                                         else
-                                         mov ax,word ptr cache[si]
-                                         mov word ptr curPos,ax
-                                         mov ax,word ptr cache[si+2]
-                                         mov word ptr curPos+2,ax
-                                         endif
+                                         POS2CUR cache,si,ax    ; 3.64: the
+                                                                ; fold (3.56's
+                                                                ; dword load)
                                          .else
                                          CLR32 curPos ; the target fits the screen
                                          .endif
@@ -7339,9 +7460,12 @@ MousePoll proc
                                         ; shifts - ~4x faster than the old
                                         ; mov cl,3/shr x,cl pairs, fix 216's
                                         ; measurement)
-        mov al,scrCols          ; 3.23: the scrollbar column is scrCols-2
-        xor ah,ah
-        SUB2 ax
+        movzx   ax, byte ptr scrCols    ; 3.23: the scrollbar column is scrCols-2
+        SUB2 ax                 ; - 3.64: SMART.INC, the last mov/xor
+                                ; pair the 3.62/3.63 sweeps missed
+                                ; (byte-identical on both builds: the
+                                ; 8086 keeps mov al/xor ah, the 386
+                                ; the same-size movzx)
         shl ax,3                ; 3.62: smart.inc encapsulates the CPU
                                 ; split the 3.58 pair kept manual - ONE
                                 ; imm8 shift on 386+, three 1-bit shifts
@@ -7578,14 +7702,9 @@ ScrUp proc
                 dec cHead
                 and cHead,CACHE_MSK     ; pop the top entry (ring, 100)
                 mov bx,si               ; BX = ((curLine-1) mod 64)*4
-                if USE386
-                mov eax,dword ptr vPos[bx] ; 3.53: one dword load/store
-                mov dword ptr curPos,eax   ; (pair was 4 mem ops)
-                else
-                mov ax,word ptr vPos[bx]
-                mov dx,word ptr vPos[bx+2]
-                SET32 curPos,ax,dx
-                endif
+                POS2CUR vPos,bx,dx      ; 3.64: the fold (3.53's one
+                                        ; dword load/store; SET32's
+                                        ; pair was the 8086 tail)
                 call SeekSoft           ; inside the block: no DOS (fix 48)
                 mov al,1
                 ret
@@ -7603,15 +7722,9 @@ ScrUp proc
                 jne @@upgo
                 cmp word ptr vTag[bx+2],dx
                 jne @@upgo
-                if USE386
-                mov eax,dword ptr vPos[bx] ; 3.53: dword top fetch
-                mov dword ptr curPos,eax
-                else
-                mov ax,word ptr vPos[bx]
-                mov word ptr curPos,ax
-                mov ax,word ptr vPos[bx+2]
-                mov word ptr curPos+2,ax
-                endif
+                POS2CUR vPos,bx,ax      ; 3.64: the fold (3.53's dword
+                                        ; top fetch; AX was the 8086
+                                        ; high scratch)
                 jmp @@upres
 @@upgo:         push cx                 ; PgUp/PgDn count their loop in CX
                 GET32 curLine,cx,si
@@ -7759,14 +7872,8 @@ ScrUp proc
         and cHead,CACHE_MSK             ; the ring's top entry (100)
         mov bx,cHead
         shl bx,2
-        if USE386
-        mov eax,dword ptr cache[bx]     ; 3.54: dword ring pop
-        mov dword ptr curPos,eax
-        else
-        mov ax,word ptr cache[bx]
-        mov dx,word ptr cache[bx+2]
-        SET32 curPos,ax,dx
-        endif
+        POS2CUR cache,bx,dx     ; 3.64: the fold (3.54's dword ring
+                                ; pop; SET32's pair was the 8086 tail)
         .if (cCnt)                      ; 3.50: never underflow ring depth
                 dec cCnt                ; drop it: last entry must again be
         .endif
@@ -7934,15 +8041,8 @@ ScrDn proc
                 jne @@sdnx
                 cmp word ptr vTag[si+2],dx
                 jne @@sdnx
-                if USE386
-                mov eax,dword ptr vPos[si] ; 3.53: dword frontier fetch
-                mov dword ptr curPos,eax
-                else
-                mov ax,word ptr vPos[si]
-                mov dx,word ptr vPos[si+2]
-                mov word ptr curPos,ax
-                mov word ptr curPos+2,dx
-                endif
+                POS2CUR vPos,si,dx      ; 3.64: the fold (3.53's dword
+                                        ; frontier fetch)
                 call SeekSoft           ; in-block: the frontier is 1 parse
                                         ; past where the last consume ended
                 jmp @@sdnc
@@ -7960,15 +8060,8 @@ ScrDn proc
                 jne @@sdng
                 cmp word ptr vTag[si+2],dx
                 jne @@sdng
-                if USE386
-                mov eax,dword ptr vPos[si] ; 3.54: dword top fetch
-                mov dword ptr curPos,eax
-                else
-                mov ax,word ptr vPos[si]
-                mov dx,word ptr vPos[si+2]
-                mov word ptr curPos,ax
-                mov word ptr curPos+2,dx
-                endif
+                POS2CUR vPos,si,dx      ; 3.64: the fold (3.54's dword
+                                        ; top fetch)
                 call SeekSoft
                 mov cntMode,1
                 mov bp,linesVis
@@ -8114,10 +8207,12 @@ ScrDn proc
                                         ; instead of 100% at the bottom (the
                                         ; original bug-5 report) and the
                                         ; gauge's eofSeen gate never opened
-                inc rIdx                ; line j is slot j mod 46: rIdx
-                .if (rIdx >= RSLOTS)    ; walks the same discipline
-                        mov rIdx,0
-                .endif
+                inc rIdx                ; line j is slot j mod RSLOTS:
+                and rIdx,RSLOTS-1       ; rIdx walks the same discipline
+                                        ; (3.64: the branchless CachePos
+                                        ; wrap; the comment's mod 46 was
+                                        ; the 2.x ring size, RSLOTS is 64
+                                        ; since 3.17)
                 INC32 curLine           ; 2.10 (243): the "65.535 top lines"
                                         ; jz guard is dead - the ring and EOF
                                         ; bound every advance
@@ -8320,7 +8415,9 @@ DrwUp1 proc
                 ; STDIN (fix 85): the new top line is already in the
                 ; ring - paint its slot, zero reads, zero parses
                 mov bx,RSLOTS
-                MOD32 curLine                   ; 2.10 (245): DX = curLine mod 46
+                MOD32 curLine                   ; 2.10 (245): DX = curLine mod
+                                                ; RSLOTS (3.64: the comment's
+                                                ; "mod 46" was the 2.x ring)
                 SLOTPTR si,offset vCache,dl
         .endif
         mov di,rowLen                   ; 3.23: draw the line on row 1
@@ -8475,15 +8572,9 @@ DrwDn1 proc
                         jne @@dn1x              ; walks alias the ring 64
                         cmp word ptr vTag[si+2],dx      ; lines apart
                         jne @@dn1x
-                        if USE386
-                        mov eax,dword ptr vPos[si] ; 3.56: dword bottom
-                        mov dword ptr curPos,eax
-                        else
-                        mov ax,word ptr vPos[si]
-                        mov word ptr curPos,ax
-                        mov ax,word ptr vPos[si+2]
-                        mov word ptr curPos+2,ax
-                        endif
+                        POS2CUR vPos,si,ax      ; 3.64: the fold (3.56's
+                                                ; dword bottom; AX was the
+                                                ; 8086 high scratch)
                         call SeekSoft           ; usually inside the block
                         jmp @@dn1p
 @@dn1x:                 jmp @@cold              ; 3.20: stale slot: the cold
@@ -8552,15 +8643,10 @@ DrwDn1 proc
                         jne @@dn1g
                         cmp word ptr vTag[si+2],dx
                         jne @@dn1g
-                        if USE386
-                        mov eax,dword ptr vPos[si] ; 3.54: dword top fetch
-                        mov dword ptr curPos,eax
-                        else
-                        mov ax,word ptr vPos[si]
-                        mov word ptr curPos,ax
-                        mov dx,word ptr vPos[si+2]
-                        mov word ptr curPos+2,dx
-                        endif
+                        POS2CUR vPos,si,dx,LOW  ; 3.64: the fold (3.54's
+                                                ; dword top fetch; LOW
+                                                ; keeps the 8086 store
+                                                ; order)
                         jmp @@dn1a
 @@dn1g:                 push cx                 ; CX can be the PgDn loop's
                         GET32 curLine,cx,si
@@ -8652,7 +8738,10 @@ DrwDn1 proc
                 sub ax,1
                 sbb dx,0                ; DX:AX = curLine + linesVis - 1
                 mov bx,RSLOTS
-                MODPAIR32               ; DX = (curLine+22) mod 46
+                MODPAIR32               ; DX = (curLine+linesVis-1) mod
+                                        ; RSLOTS (3.64: the comment's
+                                        ; "+22 mod 46" was the fixed-23
+                                        ; view of the 2.x ring)
                 SLOTPTR si,offset vCache,dl      ; slot*256 (AH/DL trick)
         .endif
         ; 3.17/3.23: bottom content row = linesVis * rowLen + 2
@@ -8948,8 +9037,7 @@ GoLine proc
         mov bx,di
         and bx,VPOSN-1
         shl bx,2
-        mov eax,dword ptr vPos[bx]      ; the anchor's exact start
-        mov dword ptr curPos,eax
+        POS2CUR vPos,bx,ax      ; 3.64: the fold - the anchor's exact start
         jmp @@wsc
 @@wsb:  mov dword ptr curPos,0          ; BOF (the old CLR32, unsplit)
 @@wsc:  sub edx,edi                     ; THE WALK COUNT = target - anchor,
@@ -8994,10 +9082,8 @@ GoLine proc
         mov bx,di
         and bx,VPOSN-1
         shl bx,2
-        mov ax,word ptr vPos[bx]        ; the anchor's exact start
-        mov word ptr curPos,ax
-        mov ax,word ptr vPos[bx+2]
-        mov word ptr curPos+2,ax
+        POS2CUR vPos,bx,ax      ; 3.64: the fold - the anchor's exact
+                                ; start (AX was the high scratch)
         sub cx,di                       ; the walk count = target - anchor
         sbb si,bp                       ; (anchor <= target: no borrow out)
         jmp @@wsc
@@ -10458,16 +10544,14 @@ DrwHdr endp
 DrwClr proc uses ax cx di
         mov es,vSeg
         mov di,rowLen           ; 3.23: row 1 starts at the real stride
-        mov ax,A_CONT or ' '
         ; 3.17: runtime height (linesVis is a variable, not a constant)
         mov cx,linesVis
-        push ax
         mov ax,rowLen
         mul cx                          ; AX = linesVis*rowLen
-        mov cx,ax
-        pop ax
-        BLKFIL
-        ret
+        mov cx,ax                       ; 3.64: the fill value loads AFTER
+        mov ax,A_CONT or ' '            ; the MUL - the push/pop park of
+        BLKFIL                          ; the 1.x draft is gone (2 bytes,
+        ret                             ; both builds)
 DrwClr endp
 
 ;------------------------------------------------------------------------------
@@ -10533,15 +10617,9 @@ DrwCnt proc uses ax bx cx dx si di bp
         jne @@cwarm
         cmp word ptr vTag[si+2],dx
         jne @@cwarm
-        if USE386
-        mov eax,dword ptr vPos[si]      ; 3.54: dword self-heal
-        mov dword ptr curPos,eax
-        else
-        mov ax,word ptr vPos[si]
-        mov word ptr curPos,ax
-        mov dx,word ptr vPos[si+2]
-        mov word ptr curPos+2,dx
-        endif
+        POS2CUR vPos,si,dx,LOW  ; 3.64: the fold (3.54's dword
+                                ; self-heal; LOW keeps the 8086
+                                ; store order)
 @@cwarm:
         call SeekSoft                   ; caller must leave curPos on the
                                         ; top line (PgDn re-anchors; End/
@@ -10929,8 +11007,11 @@ DrwSt proc uses ax bx cx dx si di
         .endif
         mov si,offset sKey
         call Cpy
-        mov byte ptr [di],0
-        call PaintStat
+        call PaintStat                  ; 3.64: the NUL store after Cpy is
+                                        ; gone - Cpy copies sKey's own NUL
+                                        ; and parks DI ON it (fix 113), so
+                                        ; the second store rewrote a 0 with
+                                        ; a 0 on every status repaint
         call ShowProg                   ; 3.26: the gauge rides EVERY status
                                         ; repaint - DrwUp1/DrwDn1 end in
                                         ; DrwSt (single-row moves update
@@ -11690,8 +11771,8 @@ ShowInfo proc uses ax bx cx dx di si es
         mov si,offset sIFile
         call Cpy
         SRCNAME si
-        call Cpy
-        mov byte ptr [di],0
+        call Cpy                        ; 3.64: Cpy parked DI on the NUL -
+                                        ; the store after it was dead
         ; Line 2: "Size: <bytes> bytes"
         mov di,offset infoBuf+80
         mov si,offset sSize
@@ -11699,8 +11780,8 @@ ShowInfo proc uses ax bx cx dx di si es
         GET32 fileSize,ax,dx
         call U2A32
         mov si,offset sBytes
-        call Cpy
-        mov byte ptr [di],0
+        call Cpy                        ; 3.64: ditto - sBytes carries its
+                                        ; own NUL
         ; Line 3: "Date: <dd-mm-yyyy hh:mm>" (file date/time, INT 21h 5700h)
         mov di,offset infoBuf+160
         .if (isFile)
@@ -11779,8 +11860,8 @@ ShowInfo proc uses ax bx cx dx di si es
         .else
                 mov si,offset sIText
         .endif
-        call Cpy
-        mov byte ptr [di],0
+        call Cpy                        ; 3.64: the mode string carries its
+                                        ; own NUL - the store was dead
         ; Show the popup (7 lines, width 44)
         mov bx,offset infoTab
         mov cx,7
@@ -11924,15 +12005,8 @@ DoSearch proc uses bx cx dx si di bp
                 jne @@srwlk     ; a walk-aliased slot would start
                 cmp word ptr vTag[bx+2],dx      ; the scan at a
                 jne @@srwlk     ; FOREIGN line (misses + miscounts)
-                if USE386
-                mov eax,dword ptr vPos[bx] ; 3.53: dword top fetch
-                mov dword ptr curPos,eax
-                else
-                mov ax,word ptr vPos[bx]
-                mov dx,word ptr vPos[bx+2]
-                mov word ptr curPos,ax
-                mov word ptr curPos+2,dx
-                endif
+                POS2CUR vPos,bx,dx      ; 3.64: the fold (3.53's dword
+                                        ; top fetch)
                 jmp @@srok
 @@srwlk:        ; 3.20: stale: GoLine re-derives the top exactly
                 GET32 curLine,cx,si
@@ -12754,7 +12828,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW363>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW365>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
