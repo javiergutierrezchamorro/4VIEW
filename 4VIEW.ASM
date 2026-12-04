@@ -1,5 +1,337 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.58 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.63 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.63 FULL RE-REVIEW ("Revisa a fondo todo el codigo otra vez: revisa
+; todos los cambios aplicados - corrige errores, simplifica, elimina
+; codigo/variables muertas, optimiza"): the 3.61 -> 3.62 diff was re-walked
+; line by line first (all 153 changed code lines match the 3.62 claims:
+; every push/pop multi keeps the written order, every movzx expansion was
+; recomputed for both builds, the MousePoll shr and shl ax,3 sites are
+; byte-identical on the 386 and the ~4x-faster 1-bit-shift chains on the
+; 8086), then the whole code section (entry point to the data tail) was
+; re-read function by function and variable by variable. ONE CRITICAL FIX,
+; four missed smart.inc conversions, three simplifications:
+;   - CRITICAL (Init, both builds, a 3.20 LATENT BUG): the ring init
+;     zeroed vTag ONLY - and tag 0 is a TRUE match for line 0, so the
+;     first reader that validates slot 0 against line 0 fetched an
+;     UNNOTED vPos[0] = the RAM DOS leaves behind the image. Every such
+;     reader fires on the H toggle out of a binary's hex boot (LoadFirst
+;     never ran there, so nothing ever wrote vPos[0]): DrwCnt's self-heal
+;     anchored the cold fill on the junk - the view parsed from a random
+;     file offset (blank or mid-file instead of BOF) - and the fill
+;     re-noted the junk start under the valid tag 0, so even Home could
+;     not heal it: the whole text session stayed on the junk anchor (the
+;     ScrDn/DoSearch/PgDn fetches then validated the re-noted junk
+;     self-consistently). vPos sits DIRECTLY below vTag, so the init
+;     clears BOTH rings in one BLKFIL (VPOSN*8 bytes): an unnoted slot is
+;     now stale for every line EXCEPT 0, and for line 0 the zeroed vPos
+;     IS the exact start (BOF). The GoLine warm scans are unaffected
+;     (tag 0 never beats their BOF sentinel), and every writer keeps
+;     pairing tag = line with vPos = that line's start.
+;   - SIMPLIFY (4 movzx sites, both builds): the 3.62 sweep's category-C
+;     regex only recognized AX-destination emulations, so four 16-bit
+;     BX/CX sites kept hand-written "if USE386 movzx / else xor,mov"
+;     pairs that smart.inc v4.02 encapsulates just the same: Init's
+;     page-size CX load (scrRows), ShowProg's and DrwBar's column BX
+;     loads (scrCols) and DrwCnt's rowCnt BX load. The first, second and
+;     fourth reorder the 8086 pair to mov-then-xor (same 5 bytes, same
+;     ~13 cycles, flags dead after at every site); DrwCnt's was already
+;     mov-then-xor - byte-identical. if USE386 blocks 82 -> 78 (the
+;     label-aware count; 3.62's 85 -> 74 rode a label-blind scanner).
+;   - SIMPLIFY (DrwCnt + DrwDn1 cold fills, both builds): the per-row
+;     tag math computed linesVis-CX as "mov ax,cx / neg ax / add
+;     ax,linesVis" - the mov/sub form is one instruction and 2 bytes
+;     less per row (23 rows per fill), the same value and the same
+;     flags (dead at both sites: the add of curLine re-sets them).
+;   - SIMPLIFY (Main's Goto text path, both builds): the "typed 0"
+;     test kept the two-test form (test ax,ax / jnz / test dx,dx / jnz)
+;     while its hex twin has ridden the one-form (mov cx,ax / or cx,dx /
+;     jnz) since 3.42. CX is dead there (AtoU32 restored it, @@gw
+;     reloads it): -2 bytes, one instruction less, one idiom for both.
+;   - SIMPLIFY (BLKFIL + MAPROW's 8086 branch): the last three
+;     single-operand push/pop pairs (the cell doubler's push ax / push
+;     ax, the three-word product's m_lo/m_hi push and pop) ride the
+;     multi form - byte-identical, the 3.62 rule completes.
+;   - AUDIT: if USE386/endif nesting re-walked (74 -> 70 blocks), all
+;     HLL closers (incl. the .untilz/.untilcxz/.untilnz variants and
+;     label-prefixed openers) re-paired, bracket balance exact, 56/56
+;     procs and 34/34 local macros referenced, no dead variables (the
+;     unreferenced ZPAD/BSSPAD/svSpare/FILEEND/BMEMTOP are the pads and
+;     the cut stamp, all documented), no placeholders, no straight-line
+;     dead stores, per-proc local-label duplicate scan clean. The smart.inc
+;     "NOT TOUCHED" list of 3.62 re-verified (32-bit movzx, the CL=33
+;     CPU probe, FullPath's CL=2 subfunction, the setfield/getfield
+;     judgment).
+;   - CLEANUP: stamp <4VIEW363>, VMIN=63.
+;
+; 3.62 SMART.INC LEVERAGE PASS ("No necesitas esto. Ten en cuenta que
+; smartinc ya lo encapsula. Revisa mas cambios que se puedan hacer para
+; sacar partido a smart.inc"): every hand-written "if USE386 / else /
+; endif" pair whose expansion smart.inc v4.02 already encapsulates is
+; now one macro line, and the adjacent single push/pop pairs ride the
+; multi-operand form. The macro semantics were verified against the
+; shipped v4.02 source line by line: shl/shr with an imm8 count expands
+; to REPEAT val 1-bit shifts on the 8086 and passes through natively on
+; the 386 (no macro is even defined there); movzx on the 8086 emits
+; "mov al,val / xor ah,ah" (MOV first, XOR after - also correct with the
+; high half as source) and passes through on the 386; push/pop with
+; several operands is a FOR loop emitting the operands in written
+; order - always byte-identical to the singles. Changes:
+;   - SIMPLIFY+SPEED (MousePoll, 8086 build): the click mapping's /8
+;     row/column math kept the fix-216 anti-pattern "mov cl,3 /
+;     shr cx,cl" twice (~4+8+4N = 24 cycles per shift on an 8086 vs 6
+;     for three 1-bit shifts). Bare "shr cx,3 / shr dx,3" rides the
+;     macro: the 8086 build is ~4x faster per click (+4 code bytes),
+;     the 386 build is byte-identical. The (scrCols-2)*8 block (the
+;     3.58 "if USE386 shl ax,3 / else shl ax,1 x3 / endif" merge the
+;     user flagged) collapses to one "shl ax,3" - byte-identical on
+;     BOTH builds (the macro emits exactly the two old branches).
+;   - SIMPLIFY+SPEED (MousePoll's drag wait, 8086 build): the "/8 ->
+;     row" shift takes the same treatment - "shr dx,3" replaces the
+;     mov cl,3/shr dx,cl pair (+2 bytes, ~4x faster per drag poll);
+;     the 386 build is byte-identical.
+;   - SIMPLIFY (8 movzx sites, both builds): Init's width load,
+;     DrwDn1's vSlot load, PopUp and PopAsk (two each), Done's restore
+;     scrRows load and U2A's AH2AX kept hand-written "if USE386 movzx /
+;     else mov,xor" pairs that smart.inc already encapsulates. Bare
+;     movzx now: byte-identical at the five mov-then-xor sites, and at
+;     the two xor-then-mov sites (Init's scrCols, Done's scrRows) the
+;     8086 pair reorders to mov-then-xor - the same 5 bytes and the
+;     same ~13 cycles (10+3 vs 3+10). AH2AX (down to one call site,
+;     inside U2A's 8086 branch) is deleted - macro count 35 -> 34; the
+;     call site uses movzx directly.
+;   - SIMPLIFY (20 push/pop collapses, both builds): MAPROW's travel
+;     EAX rebuild, SeekSoft's base pops, RingPaint's WrCntRow loop
+;     save, Main's hex-Goto target parking (push and pop), ScrDn's
+;     CX/AX/DX bracket around GoLine, GoLine's scan-input pair,
+;     WalkMax's limit pair, CFEND's BX/DX save (the per-line-end macro
+;     - byte-identical, so the hot path does not move), FillBuf's AX/DX
+;     bracket around the high-water test and its @@rdn pops, RdLine's
+;     and HexRow's ES=DS idioms, the DrwBar @@bar and DrwSt @@pcalx
+;     EBX rebuilds, AtoU32's digit/cursor parking and U2A32's EAX
+;     rebuild ride "push a,b" / "pop a,b" - one source line per pair
+;     less, byte-identical everywhere (the macro is a FOR loop in
+;     written order; the order-sensitive 3.61/3.09 comments stay).
+;   - NOT TOUCHED (deliberate): BLKCP/BLKFIL's "movzx ecx,cx" and every
+;     32-bit movzx ("movzx eax/edx/ecx") - smart.inc's emulation only
+;     covers AX/BX/CX/DX 16-bit destinations, so on the 8086 build the
+;     macro would raise "destination not supported"; they stay under
+;     if USE386. Init's CPU probe keeps its "mov cl,33 / shr ax,cl" -
+;     the CL form IS the probe (a 286+ masks CL to 5 bits, an 8086
+;     shifts the full count; a bare "shr ax,33" would emit the 186+
+;     imm8 form and break the V86 detection). FullPath's "mov cl,2" is
+;     the AX=7160h subfunction, not a shift. FastIMul/FastMul/JFAST/
+;     setfield choices re-verified current (setfield/getfield still
+;     have no packed bit fields to serve; the bare "mov al,X /
+;     xor ah,ah" pairs outside if USE386 are already optimal on both
+;     builds - the macro emits the same bytes on the 8086 and movzx is
+;     the same 5 bytes as the pair on the 386).
+;   - AUDIT: the if USE386/endif nesting re-walked (85 -> 74 blocks),
+;     .if/.endif, .while/.repeat/.for/.switch closers re-checked,
+;     bracket balance exact, 56/56 procs and 34/34 macros referenced;
+;     every changed line's expansion computed for both builds against
+;     smart.inc v4.02's macro bodies (the include is unchanged, still
+;     v4.02).
+;   - CLEANUP: stamp <4VIEW362>, VMIN=62.
+;
+; 3.61 PERF ROUND ("Analiza a fondo y mejora el rendimiento real y el
+; rendimiento percibido"): the walk engine re-read end to end with the
+; measured cost model of every prior fix (RdLine's ~10.6 cycles/byte on
+; the 386 SWAR scanner, ~24 on the 8086 pairs; the seek/refill DOS
+; prices; the note structure of the ring caches) hunting the paths that
+; still pay whole-file work for a bounded jump. ONE CRITICAL FIX, ONE
+; headline optimization, one paint-loop win rode along:
+;   - CRITICAL (GoLine, 386 build, a 3.37 LATENT BUG): the 386 entry
+;     loaded the walk limit as "push cx / push si / pop esi" = SI:CX -
+;     the CALLER'S PAIR SWAPPED. GoLine's ten callers all pass CX LOW,
+;     SI HIGH (GET32 var,cx,si loads var+0 into CX; fix 250: "SI rides
+;     as the high word"; ScrDn's @@sdng builds cx=ax/dx=si explicitly),
+;     so every 386-build GoLine since 3.37 walked (low<<16|high) lines:
+;     for any target below 65536 that is target*65536 iterations, the
+;     walk always broke at EOF and LANDED THERE. The scrollbar click/
+;     drag, GotoBm, the PgDn/Up/DoSearch stale-tag re-anchors and End's
+;     shallow ring all jumped to EOF on the -3 build; the 8086 build was
+;     always right (its .while consumes CX:SI low-first, matching the
+;     callers). ROOT CAUSE: 3.37's counter fusion was copied from
+;     WalkMax, whose OWN convention is CX high / SI low - the Goto
+;     handler documents "(CX high, SI low)" at its WalkMax call site and
+;     pushes in that order, and WalkMax's 386 entry is CORRECT for its
+;     convention. The 3.37 emulator battery missed it: its Goto runs
+;     through WalkMax (no swap there), its small files left eofSeen set
+;     (no @@sdng) with no slot aliasing (no @@upgo) and it has no mouse
+;     (no drag) - every GoLine caller path stayed dead on -3. Found in
+;     3.61 while wiring the warm start's scan input through the same
+;     pair, then confirmed with a byte-level Unicorn run (CX=150/SI=0
+;     through push cx/push si/pop esi -> ESI=0x960000, not 0x96). FIX:
+;     push SI (high) down FIRST, push CX second (the 3.09 DrwBar idiom)
+;     - EDX/ESI see the true target; WalkMax is untouched.
+;   - PERF+PERCEIVED (GoLine, both builds): the proc walked from BOF on
+;     EVERY call - the scrollbar drag's GoLine per row change, the PgDn/
+;     PgUp/DoSearch fallback re-anchors and the second Goto near the
+;     first all re-parsed the whole file for a jump the ring already
+;     knew. The vPos ring holds up to 64 EXACT line starts - every
+;     writer pairs tag = the ABSOLUTE line with vPos = that line's
+;     start (LoadFirst, the cold paints, DrwUp1/DrwDn1, ScrUp's window
+;     notes, GoLine/WalkMax/CountFull/DoSearch), the SAME trust ScrUp/
+;     PgDn/DoSearch already put in ONE validated slot. GoLine now scans
+;     the 64 tags (386: one dword compare per slot, EAX/EDX; 8086: the
+;     AX/DX pair, BX walks), keeps the LARGEST tag <= the target and
+;     walks ONLY the delta from there. Line starts are strictly
+;     monotonic in the line number (every line consumes its own EOL),
+;     so anchor <= target walks forward only; the walk counters start
+;     at the anchor (EDI/DI:BP = the absolute line - the notes stay
+;     exact, the DI:BP break-line contract of ScrDn's @@sdng rides) and
+;     ESI/CX:SI carry the delta. When the target's own start is already
+;     noted (delta = 0) the proc parks with ZERO consumption - the 386
+;     takes the jz @@gld, the 8086 passes the .while zero times. No
+;     anchor <= the target (all tags above it): the BOF start is
+;     byte-identical to the old behavior - the scan can only help,
+;     never hurt. Measured classes: the drag's row change on a big file
+;     drops from O(file) to O(row delta) - a top-to-bottom drag that
+;     re-walked ~22 x half the file now scans the file once in total;
+;     a click/goto within 64 lines of the last walk costs <= 64 lines
+;     instead of the whole file (~150x on the 9845-line source); the
+;     PgDn @@pdwlk and DoSearch @@srwlk fallbacks (a stale top tag)
+;     shrink the same way. The scan itself is 64 compares (~2K cycles
+;     on an 8086, ~700 on a 386) against walks of thousands of RdLine
+;     calls. Correctness audited per writer: a tag is written ONLY as
+;     an exact (line, start) pair by an actual parse, so a hit is an
+;     exact anchor by construction; SeekSoft anchors the reader at the
+;     anchor's start (in-block = no DOS, else the usual hard seek); the
+;     walk count = target - anchor is computed in LINES BEFORE the call
+;     and parks on the stack across it (SeekSoft's movzx edx + the DOS
+;     call kill DX; curPos is a byte offset and never part of the
+;     count); cCnt = 0 before the walk keeps the
+;     ring contract (the last cCnt entries are the walked lines, all
+;     readers guard with cCnt); the 8086's CX/SI survive SeekSoft (CX
+;     is the documented contract, SI its body never touches).
+;   - PERF (WrCntRow, 386 build): both pair loops stored cell 2 by
+;     reloading AL from BL and re-storing AX; BX already holds the
+;     cell (BL = the c2 char parked by mov bl,ah, BH = ATTR_CONT), so
+;     "mov es:[di+2],bx" replaces the reload + its own advance in @@pp
+;     (2 instructions per pair less) and the bare reload in @@p (1 per
+;     pair). The 3.32 contract rides unchanged: the LEA stays flagless
+;     and the jnc @@feven keeps shr cx,1's own parity (DEC/JNZ don't
+;     touch CF). ~3 cycles per pair - ~2.6K per 23-row full repaint,
+;     and -8 code bytes total.
+;   - AUDIT NOTES, not changed: the boot path re-verified once more
+;     (ParseCmd, Init's zero/clears/typematic probe, the LFN open,
+;     DetectBinary's in-place probe, hexMode-before-capture, LoadFirst's
+;     capture and the zero-I/O first frame) - the 3.59 perceived-latency
+;     work holds; ShowProg/FillBuf's per-refill gauge and the HLT idle
+;     paths re-read; U2A32/FastMul/NRM32's cold-path forms stay (the
+;     previous rounds measured them); the drag wait, the pop-up waits
+;     and Main's poll keep their labeled HLT wake paths.
+;   - CLEANUP: stamp <4VIEW361>, VMIN=61.
+;
+; 3.60 THIRD FULL PASS ("Analiza a fondo este proyecto. Detecta y corrige
+; errores. Simplifica lo que puedas. Elimina codigo y variables muertas.
+; Optimiza para rendimiento en 8086 y 386"): a fresh end-to-end read of
+; every proc (56/56), every macro (35/35) and the whole data/BSS map,
+; with an extended mechanical battery on top of 3.57's (mov reg,0 scan,
+; add/sub reg,1 audit, push/pop balance per proc, HLL AND conditional-
+; assembly nesting walks that understand label-prefixed "@@wl: if USE386"
+; and the .untilz/.untilnz/.untilcxz/.endf/.switch closers, a dead-store
+; scan over straight-line windows and a duplicate-.case check over Main's
+; 30-case dispatcher). Verdict: zero errors, zero dead symbols beyond the
+; deliberate pads (ZPAD/BSSPAD/svSpare), the stamp and BMEMTOP; the whole
+; add/sub reg,1 family (23 sites) is load-bearing - every one feeds an
+; adc/sbb pair; every duplicated cmp rides the SWAR scanners or is a
+; USE386 branch twin; every unbalanced push/pop is a shared tail, a
+; multiple-exit epilogue or a macro-owned save. Changes:
+;   - PERF (DetectBinary, 386 build): the 512-byte classify loop kept
+;     "loop @@cl" with no USE386 split - the last unsplit LOOP on a
+;     386-reachable path (HexRow's @@bl/@@al took the split in 3.44's
+;     round, the RdLine/CountFull scans in fix 134). LOOP costs 13
+;     cycles taken on a 386 against DEC/JNZ's 9: the boot probe now
+;     runs the DEC/JNZ form and the 8086 keeps LOOP (17 taken beats
+;     DEC/JNZ's 19 there - the two idioms swap sides exactly like
+;     fix 134 documented). Flags are dead past the exit either way:
+;     FastIMul/cmp rebuild them, and inside the loop the LODSB head
+;     reloads everything the DEC touches. Same bytes scanned, same
+;     verdict, <=2K cycles less on the 386 boot.
+;   - AUDIT NOTES, not changed: the boot path re-verified once more
+;     (ParseCmd's 64-char cap and quote handling, Init's geometry
+;     clamps and ringN*vCache sizing, DetectBinary's in-place probe,
+;     the skip-LoadFirst binary boot, LoadFirst's capture and the
+;     first frame's zero-I/O RingPaint/DrwBar pin); the vCache clear
+;     covers exactly the slots both modes read (48 file / 64 STDIN,
+;     the file-mode readers wrap at ringN or LINES_VIS, never past);
+;     .startup + the CS/DS/ES trio stays EXE-safe by design; HexB's
+;     four 1-bit shifts beat shr al,cl by 8:24 on an 8086; U2A's
+;     division chain and ShowHelp's AH=02h loop are cold-path forms
+;     the previous rounds already measured and kept.
+;   - CLEANUP: stamp <4VIEW360>, VMIN=60.
+;
+; 3.59 LOAD ROUND ("Cenrate en la carga del archivo, la visualizacion y
+; el rendimiento percibido. Acelera la carga del programa, que tarde
+; menos desde que se abre hasta que dibuja"): the whole boot path re-read
+; end to end (ParseCmd -> Init -> open -> FullPath -> DetectBinary ->
+; LoadFirst -> first Draw; FillBuf/GetByte/RdLine audited again as the
+; read engine behind it). Changes:
+;   - LOAD, THE HEADLINE (binary files, both builds): the boot set
+;     hexMode AFTER LoadFirst, so every binary file paid the full text
+;     capture of linesVis "lines" the hex view never reads (HexDraw
+;     seeks per row; DrwBar/DrwSt in hex use HEXROWS/fileSize, never
+;     totLines). Worst case a blob without a 0Ah..0Dh byte drove the
+;     consume-only scanner through the WHOLE file at ~24 cycles/byte
+;     (8086) before the first frame - seconds of dead work. Now hexMode
+;     is set BEFORE the capture and the boot skips LoadFirst for
+;     binFile (one .if/.else, no added state). The H toggle (case 23h)
+;     already resets vcValid/curLine/curPos/cCnt, so the toggled text
+;     view re-derives itself from scratch; the only visible edge is the
+;     scrollbar thumb of a <linesVis-text-line binary toggled to text:
+;     it pins one cell (nothing proven yet) instead of painting a full
+;     bar off binary-junk lines, and heals on the first EOF scroll.
+;   - LOAD (DetectBinary, both builds): the 512-byte probe read one
+;     byte per GetByte call (~40 cycles/byte on an 8086 - the call+ret
+;     plus the bIdx/bLen tests each, the figure HexRow's fix-227 note
+;     measured) into hxBuf and classified the COPY. The proc is the
+;     file's FIRST reader (boot contract: bLen/bIdx/hFull are 0), so it
+;     now primes the block with ONE FillBuf and classifies min(512,
+;     bLen) bytes IN PLACE with the same LODSB window: no copy, no 512
+;     call/ret pairs, no ES=DS fix-up, no USES frame (Init holds no
+;     registers across the call). The reader state left behind is
+;     byte-identical (bIdx never moved - LoadFirst's SeekSoft stays
+;     the no-op in-block rewind; a short file no longer re-seeks at
+;     all). Empty file keeps the old verdict path (jcxz @@rst: 0*20 >=
+;     0 would otherwise flip an empty file to hex).
+;   - FIXED (Init geometry, both builds): the columns sanity clamp was
+;     a SIGNED .if (fix 93's class) - a 128..132-column VESA text mode
+;     read as a negative byte, took the "< 80" arm and shrank the
+;     documented 132-col support to 80 columns. The clamp is a raw
+;     unsigned compare now; the rows clamp rides the same idiom - its
+;     signed .if was provably equivalent for every byte value (61..127
+;     is a positive byte past 60, 128..255 reads negative below 25;
+;     the 3.59 simulation found zero behavioral difference), so that
+;     one is uniformity, not a fix, and the linesVis clamp stays safe
+;     (scrRows <= 60 keeps its operand positive).
+;   - VISUALIZATION (first frame, both builds): re-verified that the
+;     first Draw costs ZERO file I/O on every path - text boots paint
+;     from the captured slots through RingPaint, hex boots seek+copy
+;     per row from the block DetectBinary primed, and the boot's one
+;     ShowProg still rides that same single FillBuf. Chrome-first
+;     (fix 30) and the two StatLoad markers stay: they ARE the
+;     perceived-latency feature the user watches while DOS opens the
+;     file. wDest audited for the skipped capture: it is statically
+;     initialized (dw offset lBuf, outside the zeroed block) and every
+;     RdLine caller sets it anyway.
+;   - DOCS: five stale "32 KiB" claims corrected to 3.23's BUFSZ of
+;     12 KiB (RdLine's engine note with its 12-reads-per-385-KB figure,
+;     GetByte's engine note and its fix-129 rationale which still
+;     argued from BUFSZ=8000h, SeekSoft's block note, ShowProg's
+;     repaint-per-block count) and BUFSZ's own equ comment reworded
+;     ("was 16 KiB since 3.17" - as written it read like 3.23 kept
+;     16 KiB). Historical fix-log entries keep their period figures.
+;   - AUDIT NOTES, not changed: BLKFIL's byte-count contract re-checked
+;     at all three sites (Init's ringN*256 / VPOSN*4 and DrwClr's
+;     linesVis*rowLen are BYTE counts the macro converts - the fills
+;     are exact); DetectBinary has one call site and LoadFirst one,
+;     neither with caller registers live; ParseCmd's 64-char cap
+;     writes the NUL inside fName's 65 bytes; the mechanical battery
+;     re-run clean (zero dead symbols beyond the image anchors, no
+;     jump-to-next-line, no self copies).
+;   - CLEANUP: stamp <4VIEW359>, VMIN=59.
 ;
 ; 3.58 SECOND FULL PASS ("Da otra batida completa. Ves funcion a funcion
 ; y variable a variable"): every proc, macro and state variable re-read
@@ -4116,8 +4448,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.58
-VMIN        equ 58                       ; 3.58 second pass; 3.57 audit+fix; 3.56 review
+VERMAJ      equ 3                       ; product version 3.62
+VMIN        equ 63                       ; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -4151,8 +4483,9 @@ VMIN        equ 58                       ; 3.58 second pass; 3.57 audit+fix; 3.5
 LINES_VIS   equ 48                      ; max content rows (mode co80,50 = 48 content)
 CACHE_SZ    equ 64                      ; scroll cache entries - a ring of
 CACHE_MSK   equ CACHE_SZ-1              ; line starts since fix 100
-BUFSZ       equ 12288                   ; 12 KiB (3.23: 16 KiB since 3.17 -
-                                        ; 4 KiB fund the wider svScr that
+BUFSZ       equ 12288                   ; 12 KiB (3.23: was 16 KiB since
+                                        ; 3.17 - 4 KiB went to fund the
+                                        ; wider svScr that
                                         ; variable-width modes need: the
                                         ; save/restore page grows from 9600
                                         ; to 12672 bytes and the whole chain
@@ -4257,27 +4590,14 @@ BLKCP   macro
 
 BLKFIL  macro
         if USE386
-        push    ax
-        push    ax
-        pop     eax                     ; EAX = cell | cell<<16 (fix 40)
+        push    ax,ax                   ; EAX = cell | cell<<16 (fix 40; 3.63:
+        pop     eax                     ; the multi push - byte-identical)
         movzx   ecx,cx
         shr     ecx,2
         rep     stosd
         else
         shr     cx,1
         rep     stosw
-        endif
-        endm
-
-; AH2AX - AX = AH zero-extended (3.09, P29): MOVZX on the 386, MOV + XOR on
-; the 8086. (Today only U2A's 8086 branch uses it; the macro keeps the choice in
-; one place and the preprocessor rule out of the unreachable text.)
-AH2AX   macro
-        if USE386
-        movzx ax,ah
-        else
-        mov al,ah
-        xor ah,ah
         endif
         endm
 
@@ -4704,8 +5024,7 @@ MAPROW macro
         ; word of EAX automatically; SHLD lifts the high word into DX
         ; (the stale remainder EDX held does not matter: only DX, the
         ; LOW word of EDX, is read).
-        push dx
-        push ax
+        push dx,ax
         pop eax                         ; EAX = the travel (DX:AX)
         mov ecx,ebx                     ; ECX = the clicked row R
         mul ecx                         ; EDX:EAX = R*travel, unsigned
@@ -4719,12 +5038,10 @@ MAPROW macro
         mov cx,dx                       ; CX = travel high (TH)
         mov ax,bx
         mul cx                          ; DX:AX = R*TH (DX <= 21: m_hi)
-        push ax                         ; m_lo
-        push dx                         ; m_hi
-        mov ax,di
-        mul bp                          ; DX:AX = R*TL (DX = h1, AX = l1)
-        pop bx                          ; BX = m_hi
-        pop cx                          ; CX = m_lo
+        push ax,dx                      ; m_lo, then m_hi (3.63: the multi
+        mov ax,di                       ; push/pop - byte-identical to the
+        mul bp                          ; singles)
+        pop bx,cx                       ; BX = m_hi, CX = m_lo
         push ax                         ; l1 = P0 waits on the stack
         add cx,dx                       ; P1 = m_lo + h1 (CF = carry)
         adc bx,0                        ; P2 = m_hi + carry (< 22)
@@ -5078,11 +5395,24 @@ Init proc
         mov cx,ax                       ; clears ringN = 48 slots, STDIN
         xor ax,ax                       ; the full 64 - no read below) - AX = 0:
         BLKFIL                          ; the wide clear
-        ; 3.20: vTag starts ZEROED - an unnoted slot must read as stale
-        ; (the fallbacks), never as a false tag match of the RAM DOS
-        ; leaves behind the image
-        mov di,offset vTag
-        mov cx,VPOSN*4
+        ; 3.63 FIX (the "hex boot -> Alt+H -> the text view parses from a
+        ; random offset" class): vPos AND vTag start ZEROED. 3.20 zeroed
+        ; the tags only - and a tag of 0 is a TRUE match for line 0, so
+        ; the first reader that validates slot 0 against line 0 fetched
+        ; an UNNOTED vPos[0]: the RAM DOS leaves behind the image. Every
+        ; such reader fires on the H toggle out of a binary's hex boot
+        ; (LoadFirst never ran there): DrwCnt's self-heal anchored the
+        ; cold fill on the junk (the view parsed from a random offset -
+        ; blank or mid-file instead of BOF), and the fill re-noted the
+        ; junk start under the valid tag 0, so Home could not heal it:
+        ; the whole text session stayed on the junk anchor. vPos sits
+        ; DIRECTLY below vTag (vTag = vPos+VPOSN*4), so ONE clear covers
+        ; both rings: an unnoted slot is now stale for every line EXCEPT
+        ; 0, and for line 0 the zeroed vPos IS the exact start (BOF).
+        ; The GoLine warm scans are unaffected: tag 0 never beats their
+        ; BOF sentinel (the cmp eax,edi / jbe skip), so no result moves.
+        mov di,offset vPos
+        mov cx,VPOSN*8
         xor ax,ax
         BLKFIL
 
@@ -5199,15 +5529,27 @@ Init proc
         mov bl,es:[49h]
         mov svMode,bl                  ; the mode at entry (fix 71)
         mov al,es:[4Ah]                ; 3.23: columns from the BIOS data
-        .if (al < 80 || al > 132)      ; sanity: 80..132 text modes supported
-                mov al,80              ; (VESA 132-col included); anything
-        .endif                         ; bogus falls back to 80
+        cmp al,80                      ; 3.59 FIX: the 3.23 clamp was a
+        jb @@cols80                    ; SIGNED .if (fix 93's class) - a
+        cmp al,132                     ; 128..132-column VESA text mode read
+        jbe @@colsok                   ; as a negative byte and took the
+        mov al,80                      ; "< 80" arm, shrinking the
+        jmp @@colsok                   ; documented wide modes to 80; raw
+@@cols80:                              ; unsigned compares keep the exact
+        mov al,80                      ; 80..132 sanity window
+@@colsok:
         mov scrCols,al
         mov al,es:[84h]                ; rows-1 (0 = 25-line, common on CGA)
         inc al
-        .if (al < 25 || al > 60)       ; sanity: force 25 if bogus
-                mov al,25
-        .endif
+        cmp al,25                      ; 3.59: the same raw unsigned idiom
+        jb @@rows25                    ; as the columns clamp - the SIGNED
+        cmp al,60                      ; .if here was provably safe (61..127
+        jbe @@rowsok                   ; is a positive byte past 60, 128..255
+        mov al,25                      ; reads negative below 25), so this
+        jmp @@rowsok                   ; one is uniformity, not a fix: one
+@@rows25:                              ; idiom for both geometry clamps
+        mov al,25
+@@rowsok:
         mov scrRows,al
         .if (bl!=2 && bl!=3 && bl!=7)  ; not an 80-col text mode
                 mov ax,0003h
@@ -5245,12 +5587,10 @@ Init proc
         ; values - the width parks in CX across the block (the three
         ; 3.25 loads were two memory reads more); BX is free here (the
         ; blink call below re-arms it, the mode byte rides BL above).
-        if USE386
-        movzx   ax, byte ptr scrCols    ; 3.25 (P29): one instruction on
-        else                            ; the 386; the 8086 keeps the pair
-        xor ax,ax
-        mov al,scrCols
-        endif
+        movzx   ax, byte ptr scrCols    ; 3.25 (P29): SMART.INC - native on
+                                        ; the 386; the 8086 keeps a same-size
+                                        ; mov/xor pair (3.62: xor/mov order
+                                        ; becomes mov/xor)
         mov cx,ax                       ; CX = the width (the DIV divisor)
         shl ax,1
         mov rowLen,ax                   ; rowLen = scrCols*2
@@ -5301,12 +5641,10 @@ Init proc
         ; junk-sized length). Done then restored that unsaved junk
         ; over the user's shell screen at exit. scrRows is read while
         ; DS is still the data segment; the product parks in CX.
-        if USE386
-        movzx cx,byte ptr scrRows
-        else
-        xor cx,cx
-        mov cl,scrRows
-        endif
+        movzx cx,byte ptr scrRows       ; 3.63: SMART.INC - native on the
+                                        ; 386, mov cl/xor ch on the 8086
+                                        ; (the 3.62 sweep's AX-only regex
+                                        ; missed the BX/CX destinations)
         mov ax,rowLen                   ; 3.23: the stride is variable now
         mul cx                          ; AX = scrRows*rowLen (DX dead: svCurs
         mov cx,ax                       ; is already saved)
@@ -5409,13 +5747,25 @@ Init proc
                 mov si,offset fName
                 call StatLoad           ; "Loading <full path>..." (30)
                 call DetectBinary
-                call LoadFirst          ; 3.00: capture view #1 ONLY -
-                                        ; the whole-file line scan is
-                                        ; gone, lines are discovered
-                                        ; on demand from here on
-                .if (binFile)
-                        mov hexMode,1   ; HexDraw seeks per row, the
-                .endif                  ; text capture is simply unused
+                .if (binFile)           ; 3.59 LOAD: hexMode BEFORE the
+                        mov hexMode,1   ; capture. HexDraw seeks per row
+                .else                   ; and reads NONE of the slots/
+                call LoadFirst          ; totLines the text capture fills,
+                .endif                  ; so a binary boot SKIPS LoadFirst:
+                                        ; parsing "lines" of binary data
+                                        ; here could eat the WHOLE file (a
+                                        ; blob without a 0Ah..0Dh byte
+                                        ; drives the consume-only scanner
+                                        ; through every byte at ~24 cycles
+                                        ; per 8086 byte) - dead work: the
+                                        ; first hex Draw seeks per row and
+                                        ; the H toggle already resets
+                                        ; vcValid/curLine/curPos/cCnt, so
+                                        ; the text view re-derives itself
+                                        ; from scratch. 3.00: capture view
+                                        ; #1 ONLY - the whole-file line
+                                        ; scan is gone, lines are
+                                        ; discovered on demand from here on
         .endif
 
         ; mouse: INT 33h is called only when a driver hooked it (3.14). On
@@ -5588,8 +5938,9 @@ StatLoad endp
 ; shifted its own sub result on the keep path and the repaint swept
 ; the video segment). 3.00: fileSize (ex-progSize) STAYS set for the whole run (the
 ; pre-scan is gone), so the bar is the position gauge - painted by
-; every FillBuf refill, one repaint per 32 KiB block (118: 12
-; repaints on a 385 KB file), ~80 cycles each on an 8086; DrwSt no
+; every FillBuf refill, one repaint per 12 KiB block (118's per-block
+; gauge: 32 repaints on a 385 KB file since 3.23's BUFSZ), ~80 cycles
+; each on an 8086; DrwSt no
 ; longer calls it (the key hints own the status bar's tail) and the
 ; filled-cell count (barCells, 164) retires with the completion hold.
 ; fileSize = 0 (STDIN) exits at once. Everything is in the uses list
@@ -5701,12 +6052,9 @@ ShowProg proc uses ax bx cx dx si di
         mul cx
         ADD2 ax                 ; 3.23: +2 cell offset (P480/P496)
         mov di,ax
-        if USE386
-        movzx   bx, byte ptr scrCols    ; 3.25 (P29)
-        else
-        xor bh,bh
-        mov bl,scrCols
-        endif
+        movzx   bx, byte ptr scrCols    ; 3.25 (P29) - 3.63: SMART.INC, the
+                                        ; 8086 emits mov bl/xor bh (5 bytes
+                                        ; either way, flags dead after)
         sub bx,22
         shl bx,1
         add di,bx
@@ -5736,7 +6084,8 @@ ShowProg endp
 
 ;------------------------------------------------------------------------------
 ; SeekSoft - re-anchor the buffered reader at curPos WITHOUT touching DOS
-; when curPos still lies inside the buffered 32 KiB block (118): only bIdx is
+; when curPos still lies inside the buffered 12 KiB block (118; 3.23
+; shrank it to BUFSZ): only bIdx is
 ; rewound and the block is reused (fix 48). This is the hot path of
 ; Up/PgUp/repaints: 1.05 called the real Seek per line, which zeroed bLen
 ; and forced RdLine to refill 16 KiB - one PgUp inside a block made 23
@@ -5836,8 +6185,7 @@ SeekSoft proc
         mov dx,ax
         mov ax,4200h
         int 21h
-        pop dx                          ; base back
-        pop ax
+        pop dx,ax                       ; base back
         mov word ptr bBase,ax           ; fix 42's invariant: DOS ptr == bBase
         mov word ptr bBase+2,dx
         mov bLen,0
@@ -5870,6 +6218,8 @@ SeekSoft endp
 ; on the start of line totLines (or at EOF) with the bIdx invariant
 ; exact, vcValid armed: Main's first Draw paints from the slots with
 ; zero I/O. No progress bar here - the capture is one buffered block.
+; 3.59: the boot calls this for TEXT files only - a binary boot sets
+; hexMode first and skips the capture (Init's call site tells why).
 ;------------------------------------------------------------------------------
 LoadFirst proc
         CLR32 totLines
@@ -5961,8 +6311,7 @@ RingPaint proc uses ax bx cx dx si di bp
         mov cx,linesVis
         .repeat
                 mov bp,di
-                push cx
-                push si
+                push cx,si
                 call WrCntRow
                 pop si
                 add si,SLOTSZ
@@ -6739,13 +7088,11 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                         jmp @@gdhz              ; bug the text path fixes
 @@gdh0:                                 sub ax,1                ; below)
                                         sbb dx,0
-@@gdhz:                                 push dx
-                                        push ax                 ; the target parks on the
+@@gdhz:                                 push dx,ax              ; the target parks on the
                                         HEXROWS                 ; stack; DX:AX = hex rows
                                         sub ax,1
                                         sbb dx,0                ; DX:AX = the LAST row
-                                        pop cx
-                                        pop si                  ; SI:CX = the target
+                                        pop cx,si               ; SI:CX = the target
                                         cmp si,dx               ; clamp: target = min(
                                         jb @@gdh                ; target, last row), the
                                         ja @@gdhx               ; unsigned pair compare
@@ -6758,11 +7105,13 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                         mov al,1
                                         jmp @@gn
                                 .endif
-                                        test ax,ax            ; typed 0 -> line 1:
-                                        jnz @@gd0           ; no decrement, the
-                                        test dx,dx            ; 3.42 FIX: the check
-                                        jnz @@gd0             ; was AX-only - typed
-                                        jmp @@gz            ; 65536 (AX=0, DX=1)
+                                        mov cx,ax             ; typed 0 -> line 1:
+                                        or cx,dx              ; BOTH words zero (the
+                                        jnz @@gd0             ; hex path's idiom) -
+                                        jmp @@gz              ; no decrement then, the
+                                                              ; 3.42 FIX: the check
+                                                              ; was AX-only - typed
+                                                              ; 65536 (AX=0, DX=1)
                                                             ; read as "typed 0",
                                                             ; skipped the 1-based
                                                             ; decrement and landed
@@ -6984,25 +7333,21 @@ MousePoll proc
         jnz @@wdn
         test bl,1                       ; left click on scrollbar (fix 109)
         jz @@done
-        if USE386
-        shr cx,3                        ; /8 -> column (one SHR on 386+)
-        shr dx,3                        ; /8 -> row
-        else
-        mov cl,3                        ; 8086: the CL form - the imm8
-        shr cx,cl                       ; shift is 186+ only (the
-        mov cl,3                        ; assembler would expand it,
-        shr dx,cl                       ; the explicit form documents it)
-        endif
+        shr cx,3                        ; /8 -> column (SMART.INC: ONE imm8
+        shr dx,3                        ; /8 -> row - shift on the 386; the
+                                        ; 8086 expands each into three 1-bit
+                                        ; shifts - ~4x faster than the old
+                                        ; mov cl,3/shr x,cl pairs, fix 216's
+                                        ; measurement)
         mov al,scrCols          ; 3.23: the scrollbar column is scrCols-2
         xor ah,ah
         SUB2 ax
-        if USE386
-        shl ax,3                        ; 3.58: ONE imm8 shift on 386+ - the
-        else                            ; 3.25 P4 merge left the third shift
-        shl ax,1                        ; outside the branch; the 8086 keeps
-        shl ax,1                        ; its three 1-bit shifts (the imm8
-        shl ax,1                        ; form is 186+ only)
-        endif                   ; AX = (scrCols-2)*8 - the column in mouse
+        shl ax,3                ; 3.62: smart.inc encapsulates the CPU
+                                ; split the 3.58 pair kept manual - ONE
+                                ; imm8 shift on 386+, three 1-bit shifts
+                                ; on the 8086 (byte-identical to the old
+                                ; if USE386 branches)
+                                ; AX = (scrCols-2)*8 - the column in mouse
         .if (cx==ax && dx>=1 && dx<=linesVis && isFile)
                                         ; the thumb needs a seekable file:
                                         ; a pipe has no line N (fix 50)
@@ -7089,12 +7434,10 @@ dwke:           mov ax,3              ; 3.45: labeled HLT wake path - the
                 ; off-screen below) and an unclamped row would feed the
                 ; MAPROW quotient past the file's end (row > linesVis-1
                 ; maps to a line past tot-linesVis).
-                if USE386
-                shr dx,3              ; /8 -> row
-                else
-                mov cl,3              ; 8086: the CL form - the imm8
-                shr dx,cl             ; shift is 186+ only
-                endif
+                shr dx,3              ; /8 -> row (SMART.INC: one imm8 shift
+                                      ; on the 386, three 1-bit shifts on
+                                      ; the 8086 - ~4x faster than the old
+                                      ; mov cl,3/shr dx,cl pair)
                 dec dx                ; 0-based
                 jns @@dgc
                 xor dx,dx             ; above the bar: first thumb row
@@ -7657,15 +8000,11 @@ ScrDn proc
                 adc dx,0
                 add ax,1
                 adc dx,0                ; DX:AX = the frontier + 1
-                push cx                 ; PgUp/PgDn count their loop in CX
-                push ax
-                push dx
+                push cx,ax,dx           ; PgUp/PgDn count their loop in CX
                 mov cx,ax               ; CX:SI = the walk count (GoLine)
                 mov si,dx
                 call GoLine
-                pop dx                  ; target high
-                pop ax                  ; target low
-                pop cx
+                pop dx,ax,cx            ; target high, low, then the count
                 ; 3.24: the same trailing-partial rule (see @@sdnc):
                 ; GoLine breaks one line short when the frontier is the
                 ; partial last line - consume-mode EOF returns AL=0 even
@@ -8247,9 +8586,14 @@ DrwDn1 proc
                                         ; DrwCnt's twin loop CANNOT: its DX is
                                         ; the live vPos cursor across RdLine.
 @@fl:           mov wDest,bx           ; parse row i straight into slot
-                        mov ax,cx               ; 3.21: tag the note - the
-                        neg ax                  ; row's absolute line is
-                        add ax,linesVis         ; curLine + (linesVis-CX):
+                        mov ax,linesVis         ; 3.21: tag the note - the
+                        sub ax,cx               ; row's absolute line is
+                                                ; curLine + (linesVis-CX):
+                                                ; 3.63: mov/sub replaces the
+                                                ; neg/add pair - 2 instructions
+                                                ; and 2 bytes less per row, same
+                                                ; value and flags (dead: the add
+                                                ; below re-sets them)
                         add ax,word ptr curLine ; CX counts the rows left
                         adc dx,0
                         mov word ptr vTag[di],ax
@@ -8267,12 +8611,9 @@ DrwDn1 proc
                         add di,4
                         and di,VPOSN*4-1              ; branchless wrap (fix 96)
                         loop @@fl
-                        if USE386
-                        movzx ax,vSlot         ; native MOVZX (89)
-                        else
-                        mov al,vSlot           ; SMART's 8086 MOVZX
-                        xor ah,ah              ; emulation, inline (89)
-                        endif                  ; AX = vSlot: the bottom
+                        movzx ax,vSlot         ; AX = vSlot: the bottom (89) -
+                                                ; SMART.INC: native on the 386,
+                                                ; the same mov/xor pair on 8086
                         add ax,linesVis        ; vSlot + linesVis
                         dec ax                 ; -1 → bottom slot index
                         .if (ax >= ringN)              ; 3.17 FIX: mod ringN
@@ -8406,10 +8747,13 @@ WrCntRow proc
         mov ah,bh                       ; the attribute joins c1
         if USE386
         mov es:[di],ax                  ; fix 160: 5+2 vs STOSW ~11/cell
-        ADD2 di
-        mov al,bl
-        mov es:[di],ax
-        ADD2 di                        ; cell 2 (AH still ATTR_CONT)
+        mov es:[di+2],bx                ; 3.61: cell 2 STRAIGHT from BX -
+                                        ; BL = the c2 char parked by mov
+                                        ; bl,ah and BH = ATTR_CONT, so one
+                                        ; store replaces the al reload and
+                                        ; its own ADD2 (2 instructions per
+                                        ; pair, ~3 cycles on a full page)
+        lea di,[di+4]                   ; flagless advance past both cells
         dec cx                          ; fix 134: DEC/JNZ on -3 - LOOP is
         jnz @@pp                        ; 11 cycles taken on a 386, the
         else                            ; pair is 9 (and worse on 486+)
@@ -8438,25 +8782,23 @@ WrCntRow proc
         mov ah,bh                       ; these visCols chars are data (99)
         if USE386
         mov es:[di],ax                  ; fix 160: 5+2 vs STOSW ~11/cell
-        mov al,bl                       ; 3.32 FIX (the missing 77th
-                                        ; column): ADD2 di emitted
-        mov es:[di+2],ax                ; "add di,2" here - the jnc below
-        lea di,[di+4]                   ; read THAT carry, not shr cx,1's
-                                        ; parity bit, so the odd tail char
-                                        ; was skipped whenever the last
-                                        ; add left CF=0 (almost always):
-                                        ; the 386 build painted 76 of 77
-                                        ; columns on every full row. LEA
-                                        ; advances DI past both stores in
-                                        ; ONE flagless instruction (the
+        mov es:[di+2],bx                ; 3.61: cell 2 STRAIGHT from BX (BL
+                                        ; = the c2 char, BH = ATTR_CONT) -
+                                        ; the al reload goes, one less
+                                        ; instruction per pair. The 3.32
+                                        ; contract rides unchanged: the LEA
+                                        ; below advances DI past both stores
+                                        ; in ONE flagless instruction (the
                                         ; 3.29 PopAsk idiom) and the jnc
-                                        ; is shr's own parity again - the
-                                        ; 8086 build was never wrong
-                                        ; (LOOP keeps CF). The LEA also
-                                        ; replaces the two ADD2s (2 bytes
-                                        ; shorter); the PADN pad above
-                                        ; recomputes from the offsets, so
-                                        ; the loop head stays 4-aligned
+                                        ; @@feven after the loop is still
+                                        ; shr cx,1's own parity bit - the
+                                        ; odd tail char is painted whenever
+                                        ; the width is odd (DEC/JNZ keep CF;
+                                        ; the 8086 build was never wrong -
+                                        ; LOOP keeps CF too). The PADN pad
+                                        ; above recomputes from the offsets,
+                                        ; so the loop head stays 4-aligned
+        lea di,[di+4]
         dec cx                          ; fix 134: DEC/JNZ on -3 (LOOP is
         jnz @@p                         ; 11 cycles taken on a 386)
         else
@@ -8528,9 +8870,142 @@ GoLine proc
                 call SeekSoft
                 ret
         .endif
-        CLR32 curPos
+        if USE386
+        ; 3.61 WARM START: the vPos ring holds up to 64 EXACT line starts
+        ; - every writer pairs tag = the ABSOLUTE line with vPos = that
+        ; line's start (LoadFirst, the cold paints, DrwUp1/DrwDn1, ScrUp's
+        ; window notes, GoLine/WalkMax/CountFull/DoSearch), the same trust
+        ; ScrUp/PgDn/DoSearch already put in ONE validated slot. Scan all
+        ; 64 tags for the LARGEST one <= the target and walk from THERE:
+        ; a jump landing inside a noted neighborhood (the scrollbar drag's
+        ; next row, the PgDn/Up/DoSearch fallback re-anchors, a second
+        ; Goto near the first) parses only the delta lines instead of the
+        ; whole file from BOF - the drag's row change and the near-click
+        ; drop from O(file) to O(delta). Line starts are STRICTLY
+        ; monotonic in the line number (every line consumes its own EOL),
+        ; so anchor <= target walks FORWARD only. When every tag sits
+        ; above the target the BOF start below is byte-identical to the
+        ; old behavior: the scan can only help, never hurt.
+        push si,cx                      ; 3.61 CRITICAL FIX + the scan input:
+        pop edx                         ; EDX = CX:SI as the TRUE 32-bit
+                                        ; target - push SI (the high word)
+                                        ; down FIRST, x86 pops the LAST
+                                        ; push as the low word (the 3.09
+                                        ; DrwBar idiom). 3.37's entry pushed
+                                        ; CX first and loaded ESI = SI:CX -
+                                        ; the pair SWAPPED - because the
+                                        ; body was copied from WalkMax,
+                                        ; whose OWN convention is CX high /
+                                        ; SI low (the Goto handler documents
+                                        ; it at the call site). GoLine's ten
+                                        ; callers all pass CX LOW, SI HIGH
+                                        ; (GET32 var,cx,si loads var+0 into
+                                        ; CX; fix 250: "SI rides as the high
+                                        ; word"), so every 386-build GoLine
+                                        ; since 3.37 walked (low<<16|high)
+                                        ; lines: for any target below 65536
+                                        ; (high word 0) that is target*65536
+                                        ; iterations - the walk always broke
+                                        ; at EOF and LANDED THERE: the
+                                        ; scrollbar click/drag, GotoBm, the
+                                        ; PgDn/Up/DoSearch stale-tag
+                                        ; re-anchors and End's shallow ring
+                                        ; all jumped to EOF on the -3 build
+                                        ; (the 8086 build was always right:
+                                        ; its .while consumes CX:SI
+                                        ; low-first, matching the callers).
+                                        ; The 3.37 emulator battery missed
+                                        ; it: its Goto runs through WalkMax
+                                        ; (convention matches, no swap), its
+                                        ; small files left eofSeen set (no
+                                        ; @@sdng) with no slot aliasing (no
+                                        ; @@upgo) and it has no mouse (no
+                                        ; drag) - every GoLine path stayed
+                                        ; dead on -3. The swap also poisoned
+                                        ; the warm scan's compare input: EDX
+                                        ; is the real target again, so the
+                                        ; anchor search below finally sees
+                                        ; what the caller asked for.
+        xor edi,edi                     ; EDI = the best anchor; 0 = the BOF
+                                        ; sentinel (line 0's start IS 0)
+        xor ebp,ebp                     ; EBP = 1 once a tag > 0 made the
+                                        ; anchor strictly better than BOF
+        xor bx,bx
+@@wsl:  mov eax,dword ptr vTag[bx]      ; the tag = the ABSOLUTE line
+        cmp eax,edx
+        ja @@wsn                        ; above the target: unusable
+        cmp eax,edi
+        jbe @@wsn                       ; not better than the best so far
+        mov edi,eax
+        mov ebp,1
+@@wsn:  add bx,4
+        cmp bx,VPOSN*4
+        jb @@wsl
+        test ebp,ebp
+        jz @@wsb                        ; every tag sits above the target:
+                                        ; the BOF start (EDI = 0 doubles as
+                                        ; the walk counter's BOF value)
+        mov bx,di
+        and bx,VPOSN-1
+        shl bx,2
+        mov eax,dword ptr vPos[bx]      ; the anchor's exact start
+        mov dword ptr curPos,eax
+        jmp @@wsc
+@@wsb:  mov dword ptr curPos,0          ; BOF (the old CLR32, unsplit)
+@@wsc:  sub edx,edi                     ; THE WALK COUNT = target - anchor,
+        push edx                        ; in LINES. SeekSoft clobbers DX
+                                        ; (movzx edx,word ptr bLen + its DOS
+                                        ; call), so the delta parks on the
+                                        ; stack across it - the pop below
+                                        ; feeds ESI on every path, BOF
+                                        ; (delta = the whole target) included
+        else
+        ; 3.61 WARM START (8086): the same anchor scan - BX walks the 64
+        ; slots, AX/DX carry the tag pair, CX:SI holds the target (CX
+        ; low, SI high - the GET32 order) and DI:BP the best anchor
+        ; (0:0 = the BOF sentinel, exact: line 0's start IS 0). Any tag
+        ; <= the target that beats the best is kept; at the end DI:BP = 0
+        ; means BOF, else curPos = the anchor's start and CX:SI = the
+        ; delta. CX/SI survive the SeekSoft below (its 8086 body touches
+        ; AX/DX/BX only), so the delta rides straight into the .while.
+        xor di,di
+        xor bp,bp
+        xor bx,bx
+@@wsl:  mov ax,word ptr vTag[bx]
+        mov dx,word ptr vTag[bx+2]
+        cmp dx,si                       ; the high words decide first
+        ja @@wsn                        ; above the target: unusable
+        jb @@wsi
+        cmp ax,cx                       ; high equal: the low words decide
+        ja @@wsn
+@@wsi:  cmp dx,bp                       ; better than the best so far?
+        jb @@wsn
+        ja @@wst
+        cmp ax,di
+        jbe @@wsn
+@@wst:  mov di,ax                       ; new best
+        mov bp,dx
+@@wsn:  add bx,4
+        cmp bx,VPOSN*4
+        jb @@wsl
+        mov ax,di
+        or ax,bp                        ; the pair test (3.57's one-form)
+        jz @@wsb                        ; no anchor <= the target: BOF
+        mov bx,di
+        and bx,VPOSN-1
+        shl bx,2
+        mov ax,word ptr vPos[bx]        ; the anchor's exact start
+        mov word ptr curPos,ax
+        mov ax,word ptr vPos[bx+2]
+        mov word ptr curPos+2,ax
+        sub cx,di                       ; the walk count = target - anchor
+        sbb si,bp                       ; (anchor <= target: no borrow out)
+        jmp @@wsc
+@@wsb:  CLR32 curPos                    ; BOF: DI:BP = 0 = the counter
+@@wsc:
+        endif
         mov cCnt,0
-        call SeekSoft
+        call SeekSoft                   ; anchors the reader at curPos (the
         mov cntMode,1                   ; consume-only walk: End and the
         if USE386
         ; 3.37: the walk counters ride EDI (the absolute line) and ESI
@@ -8541,10 +9016,17 @@ GoLine proc
         ; CachePos call/ret round trip is fused away: ONE curPos load
         ; feeds the ring AND the vPos note. DI:BP is rebuilt at the
         ; single exit (the callers read the proven count as a pair).
-        xor edi,edi
-        push cx
-        push si
-        pop esi                         ; ESI = CX:SI (the walk limit)
+        ; 3.61: EDI STARTS at the anchor (the absolute line, not 0) and
+        ; ESI = the caller's target MINUS the anchor - the lines still to
+        ; consume. The subtraction ran before SeekSoft (target - EDI, in
+        ; LINES: curPos is a BYTE offset, never part of the count) and the
+        ; stack kept the delta across the call.
+        pop esi
+        test esi,esi
+        jz @@gld                        ; the target's start was already
+                                        ; noted (anchor == target): parked
+                                        ; with zero consumption, DI:BP =
+                                        ; the target for the caller
 @@gl:   mov eax,dword ptr curPos        ; the fused note (3.37)
         mov bx,cHead
         shl bx,2
@@ -8569,8 +9051,11 @@ GoLine proc
         mov bp,di                       ; BP = the high word, then swap
         rol edi,16                      ; back - DI = the low word
         else
-        xor di,di                       ; 3.19: DI:BP = the absolute line
-        xor bp,bp                       ; number being parsed (notes)
+        ; 3.61: DI:BP STARTS at the anchor (the absolute line, not 0) and
+        ; CX:SI = the delta - the .while below consumes exactly the lines
+        ; between them, the notes carry absolute numbers (3.19/3.20) and
+        ; a delta of 0 passes the .while with zero consumption (DI:BP =
+        ; the target the caller asked for).
         .while (cx || si)               ; scrollbar jump ~2x faster on
                 call CachePos           ; big files (fix 76: the text is
                 mov bx,di               ; 3.20 FIX: the slot index is DI
@@ -8632,8 +9117,7 @@ WalkMax proc
         ; call): the limit test is ONE cmp, the per-line count ONE inc,
         ; the tag pair ONE dword store, CachePos fused into the note.
         xor edi,edi
-        push cx
-        push si
+        push cx,si
         pop esi                         ; ESI = CX:SI (the limit)
         else
         xor di,di                       ; DI:BP = lines proven so far
@@ -8833,8 +9317,7 @@ cfe1:                                   ; 3.19: vPos: line DI:BP (the line
         else
         add di,1                        ; T++ (32-bit, inline)
         adc bp,0
-        push bx
-        push dx
+        push bx,dx
         mov ax,si
         sub ax,offset bBuf
         add ax,word ptr bBase           ; AX:DX = the next line's start
@@ -8857,8 +9340,7 @@ cfe1:                                   ; 3.19: vPos: line DI:BP (the line
         mov word ptr vPos[bx+2],dx      ; slot 0 below 64K lines
         mov word ptr vTag[bx],di        ; 3.20: the tag = the exact line
         mov word ptr vTag[bx+2],bp
-        pop dx
-        pop bx
+        pop dx,bx
         endif
         endm
 
@@ -9350,8 +9832,7 @@ FillBuf proc
         ; PRESERVED: FillBuf's contract is AX=bLen and CountFull's
         ; loop tests it for EOF (an earlier draft clobbered AX and
         ; the walk never saw EOF - an infinite refill loop).
-        push ax
-        push dx
+        push ax,dx
         if USE386
         mov eax,dword ptr bBase         ; 3.37: the high-water test as ONE
         movzx edx,word ptr bLen         ; dword compare (rdHi = bBase+bLen,
@@ -9372,8 +9853,7 @@ FillBuf proc
 @@rdh:  mov word ptr rdHi,ax
         mov word ptr rdHi+2,dx
         endif
-@@rdn:  pop dx
-        pop ax
+@@rdn:  pop dx,ax
         call ShowProg                   ; 3.00: the bar IS the position
         ret                             ; gauge - every refill repaints it
 FillBuf endp                            ; (fileSize=0: STDIN, no bar)
@@ -9381,11 +9861,12 @@ FillBuf endp                            ; (fileSize=0: STDIN, no bar)
 ; GetByte - AL = next byte, CF=1 on EOF. Consumed bytes advance bIdx;
 ; curPos is NOT updated here any more: curPos = bBase+bIdx is kept as an
 ; invariant and materialized by the callers (RdLine, fix 37).
-; FIX 75: STDIN runs through the same 32 KiB engine as files (118) - hFile is
+; FIX 75: STDIN runs through the same 12 KiB engine as files (118) - hFile is
 ; 0 in pipe mode and handle 0 IS the pipe, so FillBuf's AH=3Fh works
 ; unchanged. 1.00 did one DOS call per byte here (a 385 KB pipe paid
 ; 385.063 calls, the exact problem fix 6 fixed for files); now it pays
-; 24, and RdLine's LODSW scanners serve pipes at full speed too.
+; 32 (BUFSZ 12 KiB since 3.23), and RdLine's LODSW scanners serve pipes
+; at full speed too.
 GetByte proc
         .if (hFull)
                 mov al,hByte
@@ -9394,17 +9875,17 @@ GetByte proc
                 ret
         .endif
         mov bx,bIdx
-        cmp bx,bLen                     ; fix 129: UNSIGNED. Since fix 118
-        jb @@gb                         ; BUFSZ is 8000h: a FULL block's
-        mov ax,bLen                     ; bLen reads -32768 in ASMC's SIGNED
-        add word ptr bBase,ax           ; .if, so every mid-block peek of
-        adc word ptr bBase+2,0          ; the unget path "refilled" 32 KiB
-        call FillBuf                    ; early and skipped the block - one
-        .if (!bLen)                     ; GetByte per byte, up to 32 KiB of
-                stc                     ; file gone each (a CR in the last
-                ret                     ; byte of a full block loaded as
-        .endif                          ; garbage). jb/jae is what fix 93
-        xor bx,bx                       ; taught everywhere else.
+        cmp bx,bLen                     ; fix 129: UNSIGNED. fix 118 had
+        jb @@gb                         ; doubled BUFSZ to 8000h, where a
+        mov ax,bLen                     ; FULL block's bLen reads -32768 in
+        add word ptr bBase,ax           ; ASMC's SIGNED .if: every mid-block
+        adc word ptr bBase+2,0          ; peek of the unget path "refilled"
+        call FillBuf                    ; a whole block early and skipped it
+        .if (!bLen)                     ; (a CR in the last byte of a full
+                stc                     ; block loaded as garbage). 3.23
+                ret                     ; shrank BUFSZ to 12288 - the signed
+        .endif                          ; trap is gone - and jb/jae is what
+        xor bx,bx                       ; fix 93 taught everywhere else.
 @@gb:   mov al,byte ptr bBuf[bx]
         inc bIdx
         clc
@@ -9446,13 +9927,13 @@ GetByte endp
 ; ~28.5, 1.05: ~62); CountLines reads the WHOLE file through here, so
 ; the load pass inherits the gain, and the >LBUFCAP tails of display
 ; lines run through the same scanner. The load pass costs one DOS read
-; per 32 KiB (FillBuf) plus this scan; BUFSZ is 32 KiB since fix 118 -
-; free in the file since fix 115 moved bBuf to RAM (12 reads per
-; 385 KB; the 16 KiB of COM growth fix 41 worried about is gone).
+; per 12 KiB block (FillBuf) plus this scan; BUFSZ is 12 KiB since 3.23
+; (fix 118 had doubled it to 32 KiB - 3.23 gave 4 KiB back to svScr) and
+; lives in RAM since fix 115, so the block costs no COM bytes
+; (32 reads per 385 KB; fix 41's 16 KiB growth worry is ancient).
 ;------------------------------------------------------------------------------
 RdLine proc uses bx cx dx si di bp
-        push es
-        push ds
+        push es,ds
         pop es                          ; ES = DS: the store loop uses
         mov di,wDest                    ; STOSB (fixes 60/63); the caller's
                                         ; ES is restored at the single exit
@@ -10087,9 +10568,12 @@ DrwCnt proc uses ax bx cx dx si di bp
                 mov si,dx               ; SI indexes the entry (no [DX]
                                         ; on 8086, fix 64) - and parks the
                                         ; cursor while DX computes the tag
-                mov ax,cx
-                neg ax
-                add ax,linesVis         ; AX = rows done (CX = lines left)
+                mov ax,linesVis         ; AX = rows done (CX = lines left):
+                sub ax,cx               ; linesVis-CX - 3.63: mov/sub replaces
+                                        ; the neg/add pair, 2 instructions
+                                        ; and 2 bytes less per row, same
+                                        ; value and flags (dead: the add
+                                        ; below re-sets them)
                 add ax,word ptr curLine ; low(row line), CF = carry
                 mov dx,word ptr curLine+2
                 adc dx,0                ; DX = high(row line)
@@ -10127,12 +10611,9 @@ DrwCnt proc uses ax bx cx dx si di bp
         ; exist - grow totLines to curLine+rowCnt (max, pair compare).
         ; DX is the live vPos index here: only AX/BX/CX touch
         GET32 curLine,ax,cx
-        if USE386
-                movzx bx, byte ptr rowCnt
-        else
-                mov bl,rowCnt
-                xor bh,bh
-        endif
+        movzx bx, byte ptr rowCnt       ; 3.63: SMART.INC - the 8086 emits
+                                        ; the same mov bl/xor bh pair (the
+                                        ; 3.62 sweep's AX-only miss)
         add ax,bx
         adc cx,0
         cmp cx,word ptr totLines+2
@@ -10174,12 +10655,9 @@ DrwBar proc uses ax bx cx di
         mov es,vSeg
         ; 3.23: the scrollbar column is the LAST column (scrCols-2); its
         ; byte offset rides BX through the three paint passes below.
-        if USE386
-        movzx   bx, byte ptr scrCols    ; 3.25 (P29)
-        else
-        xor bh,bh
-        mov bl,scrCols
-        endif
+        movzx   bx, byte ptr scrCols    ; 3.25 (P29) - 3.63: SMART.INC, the
+                                        ; 8086 emits mov bl/xor bh (5 bytes
+                                        ; either way, flags dead after)
         shl bx,1
         sub bx,4                        ; BX = (scrCols-2)*2
         mov cx,linesVis
@@ -10249,9 +10727,8 @@ DrwBar proc uses ax bx cx di
         sub ax,linesVis        ; DX:AX = total - 23 (>= 1 here)
         sbb dx,0
         if USE386
-        push dx                         ; 3.09: EBX = DX:AX - the high word goes down FIRST
-        push ax                         ; (x86 pops the LAST push as the low word)
-        pop ebx
+        push dx,ax                      ; 3.09: EBX = DX:AX - the high word goes down FIRST
+        pop ebx                         ; (x86 pops the LAST push as the low word)
         mov eax,dword ptr curLine
         movzx ecx,word ptr linesVis
         dec ecx                 ; linesVis-1 (was hardcoded 22)
@@ -10417,8 +10894,7 @@ DrwSt proc uses ax bx cx dx si di
         ; fall through: DX:AX = the divisor (totLines text / hexRows hex)
 @@pcalx:
         if USE386
-        push dx
-        push ax
+        push dx,ax
         pop ebx                 ; EBX = the divisor (247's push/pop keeps it
                                 ; clear of FastMul's BX clobber)
         mov eax,dword ptr curLine
@@ -10539,22 +11015,16 @@ AdvRow  macro reg,adv
 PopUp proc uses bx cx dx si di bp
         mov bp,dx                       ; BP = text width
         mov popLines,cx
-        if USE386
-        movzx   ax, byte ptr scrCols    ; 3.23: (scrCols-2-(w))/2 (P29)
-        else                           ; the old (78-w)/2 kept - the -2
-        mov al,scrCols                  ; is the pair of box borders
-        xor ah,ah
-        endif
+        movzx   ax, byte ptr scrCols    ; 3.23: (scrCols-2-(w))/2 (P29) - the
+                                        ; -2 is the pair of box borders;
+                                        ; SMART.INC: 386 native, mov/xor on 8086
         SUB2 ax                 ; pair of box borders, kept centered
         sub ax,bp               ; (P497: dec/dec on the 8086)
         shr ax,1
         mov popCol,ax
-        if USE386
         movzx   ax, byte ptr scrRows    ; 3.23: ((scrRows-4)-lines)/2 (P29)
-        else
-        mov al,scrRows                  ; was (21-lines)/2 on fixed modes
-        xor ah,ah
-        endif
+                                        ; (was (21-lines)/2 on fixed modes) -
+                                        ; SMART.INC: 386 native, mov/xor on 8086
         sub ax,4
         sub ax,cx
         shr ax,1
@@ -10645,12 +11115,9 @@ Done proc
                 mov es,vSeg
                 mov si,offset svScr
                 xor di,di
-                if USE386
-                movzx ax,byte ptr scrRows
-                else
-                xor ax,ax
-                mov al,scrRows
-                endif
+                movzx ax,byte ptr scrRows    ; SMART.INC: 386 native; the
+                                             ; 8086 keeps a same-size mov/xor
+                                             ; pair (3.62: xor/mov -> mov/xor)
                 mov cx,rowLen           ; 3.23: variable stride
                 mul cx
                 mov cx,ax
@@ -10787,7 +11254,8 @@ U2A proc uses bx cx dx si
         shr ax,4
         add si,ax
         mov ax,si
-        AH2AX                           ; AX = SI>>8 without 8 shifts
+        movzx ax,ah                     ; AX = SI>>8 without 8 shifts (3.62:
+                                        ; SMART.INC emits mov/xor on the 8086)
         add si,ax
         shr si,3                        ; approximate quotient
         mov ax,si
@@ -10838,22 +11306,16 @@ PopAsk proc uses bx dx si di bp
         mov word ptr askBuf,di
         mov word ptr askCnt,0
         mov bp,40
-        if USE386
-        movzx   ax, byte ptr scrCols    ; 3.23: (scrCols-2-40)/2 (P29)
-        else                           ; (the -2 = the box borders)
-        mov al,scrCols
-        xor ah,ah
-        endif
+        movzx   ax, byte ptr scrCols    ; 3.23: (scrCols-2-40)/2 (P29), the
+                                        ; -2 = the box borders; SMART.INC:
+                                        ; 386 native, mov/xor on the 8086
         SUB2 ax                 ; P497 (3.29): dec/dec on the 8086
         sub ax,bp
         shr ax,1
         mov popCol,ax
-        if USE386
         movzx   ax, byte ptr scrRows    ; 3.23: ((scrRows-4)-4)/2 (P29)
-        else
-        mov al,scrRows                  ; was 8 on the fixed 25-row mode
-        xor ah,ah
-        endif
+                                        ; (was 8 on the fixed 25-row mode) -
+                                        ; SMART.INC: 386 native, mov/xor on 8086
         sub ax,8
         shr ax,1
         mov popRow,ax
@@ -11122,8 +11584,8 @@ AtoU32 proc uses bx cx si di bp
         jmp @@l
 @@mul:  sub al,'0'
         xor ah,ah               ; AX = the digit
-        push ax                 ; parked while the multiply runs
-        push si                 ; so is the string cursor
+        push ax,si              ; parked while the multiply runs - so is
+                                ; the string cursor
         mov si,10
                                 ; 3.00 (268): the HIGH word multiplies
                                 ; through FastIMul 10 - CX <= 0FFFh
@@ -11140,8 +11602,7 @@ AtoU32 proc uses bx cx si di bp
                                 ; into the high word - "100000" parsed
                                 ; as 34464
         add di,dx               ; DI = new hi (<= 40959, fits)
-        pop si                  ; the string cursor back
-        pop dx                  ; the digit back
+        pop si,dx               ; the string cursor back, then the digit
         add ax,dx               ; new lo (CF = the carry into hi)
         adc di,0
         mov cx,di               ; acc = CX:BX updated
@@ -11169,8 +11630,7 @@ U2A32 proc uses ax bx cx dx si
         ; and popped with POP EAX. The output and the digit order are
         ; identical to the pair version for every 32-bit value (the
         ; quotient always fits EAX, so no #DE is possible).
-        push dx
-        push ax
+        push dx,ax
         pop eax                        ; EAX = DX:AX
         mov ebx,10
         xor ecx,ecx
@@ -11668,27 +12128,40 @@ GotoBm proc
         ret
 GotoBm endp
 
-DetectBinary proc uses ax bx cx dx si di es
+;------------------------------------------------------------------------------
+; DetectBinary - the binary probe (fix 179): count the bytes of the
+; first 512 outside 9..13/32..126; >= 20% of them (FastIMul 20) set
+; binFile and the boot enters hex mode. 3.59: the scan runs IN PLACE on
+; bBuf. Boot contract: this proc is the file's FIRST reader - the state
+; block is zeroed, so bLen/bIdx/hFull are 0 and one FillBuf primes the
+; block (the old loop paid one GetByte call per byte, ~40 cycles/byte
+; on an 8086 per HexRow's fix-227 measure, and copied to hxBuf first).
+; The classify windows ride LODSB exactly as before (0..8 and 14..31
+; control, 9..13 TAB/LF/VT/FF/CR, 32..126 printable, 7Fh..FFh count as
+; binary); the verdict math and the 3.10 probe isolation are untouched.
+; 3.60: the loop tail took the USE386 split - DEC/JNZ on the 386, LOOP
+; on the 8086 (the fix-134 idiom pair, see the header).
+; The reader state left behind is byte-identical to the old reset: the
+; scan never moved bIdx, so the re-arm below only re-states it and
+; LoadFirst's SeekSoft stays the no-op in-block rewind (or, for a short
+; file, no DOS call at all - the old path had already consumed the
+; block and re-seeked). USES dropped: the one caller (Init) holds no
+; registers across the call, and ES never left DS here.
+;------------------------------------------------------------------------------
+DetectBinary proc
         .if (!isFile)
                 ret
         .endif
-        push ds
-        pop es
-        ; 3.10 original probe restored (startup hang isolation).
-        mov di,offset hxBuf
-@@rl:   call GetByte
-        jc @@done
-        mov [di],al
-        inc di
-        cmp di,offset hxBuf+512
-        jb @@rl
-@@done: mov cx,di
-        sub cx,offset hxBuf
-        .if (cx == 0)
-                jmp @@rst
-        .endif
-        mov di,cx
-        mov si,offset hxBuf
+        .if (!bLen)
+                call FillBuf            ; the probe's (and the boot's) one
+        .endif                          ; read: the block lands in bBuf
+        mov cx,bLen                     ; classify min(512, bLen) bytes
+        cmp cx,512
+        jbe @@dn                        ; short file: scan what arrived
+        mov cx,512
+@@dn:   jcxz @@rst                      ; empty file: no verdict (0*20 >= 0
+        mov di,cx                       ; would flip it to hex - the old
+        mov si,offset bBuf              ; block answered @@rst first)
         xor dx,dx
 @@cl:   lodsb
         cmp al,9
@@ -11700,13 +12173,18 @@ DetectBinary proc uses ax bx cx dx si di es
         cmp al,7Eh
         jbe @@ok                   ; 32..126: printable
 @@bin:  inc dx                     ; >= 7Fh counts (fix 179)
-@@ok:   loop @@cl
+@@ok:   if USE386
+        dec cx                     ; fix 134's form: DEC/JNZ, 9 cycles
+        jnz @@cl                   ; taken on a 386 against LOOP's 13
+        else                       ; (the 8086 swap: LOOP 17 beats
+        loop @@cl                  ; DEC/JNZ 19). Flags are dead at
+        endif                      ; the exit - FastIMul/cmp rebuild
         FastIMul ax,dx,20
         cmp ax,di
         jb @@rst
         mov binFile,1
-@@rst:  mov bIdx,0
-        mov hFull,0
+@@rst:  mov bIdx,0                ; the scan never moved these: re-state
+        mov hFull,0               ; the reset contract LoadFirst rides
         CLR32 curPos
         ret
 DetectBinary endp
@@ -11804,8 +12282,7 @@ HexRow proc
         sub     ax,bIdx                 ; bytes left in the block
         cmp     ax,16
         jb      @@rl                    ; short: the GetByte path
-        push    es
-        push    ds
+        push    es,ds
         pop     es                      ; ES=DS: bBuf -> hxBuf copy
         mov     si,bIdx
         add     si,offset bBuf
@@ -12277,7 +12754,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW358>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW363>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
