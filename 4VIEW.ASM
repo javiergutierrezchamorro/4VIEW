@@ -1,5 +1,42 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.65 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.67 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.67 FULL INDEPENDENT RE-READ ("Revisa el código completo. No sólo las
+; últimas revisiones"): every proc, macro and the data map re-examined
+; from the entry point, not as a diff of 3.66. One real win:
+;   - PERF (End @@epg note walk, both builds): the 3.65 recompute was
+;     correct given the *assumed* register budget, but DI is not used
+;     inside the loop - only its value (the absolute count low word for
+;     the UNKNOWN finalize) must survive it. Push DI, park the invariant
+;     stop offset there, restore after @@epd: the 3.64 hoist is safe
+;     again. Up to ~48 iterations x ~20 clocks saved per End; the hang
+;     class cannot return (the parked register is not the body's scratch).
+;   - NO other bugs, dead symbols or unbalanced structures found. The
+;     3.66 Init movzx and README stay. All 56 procs and 35 macros live;
+;     pads remain the only unreferenced data symbols.
+;   - CLEANUP: stamp <4VIEW367>, VMIN=67.
+;
+; 3.66 FULL RE-REVIEW ("Analiza este proyecto a fondo. Ves función a función:
+; 1) Corrige errores 2) simplifica todo lo que puedas 3) Elimina código/
+; variables muertas 4) Optimiza para rendimiento en 8086 y 386"):
+;   the whole source (procs, macros, data/BSS map and the 3.65 End path)
+;   was re-read end to end after the 3.65 regression fix. Verdict:
+;   - NO NEW BUGS in the 3.65 landing note walk or any other path. The
+;     @@epg stop recompute is the only correct shape (AX is the body's
+;     only scratch; parking the stop above the loop is what produced the
+;     3.65 hang). Register contracts, push/pop balance, if USE386 nesting,
+;     ring discipline (vPos/vTag pair writes, cCnt guards, CACHE_MSK wraps)
+;     and the 32-bit compare/DIV sites re-derived clean.
+;   - SIMPLIFY (Init geometry, both builds): the linesVis clamp's final
+;     "xor ah,ah / mov linesVis,ax" becomes "movzx ax,al" - the same
+;     SMART.INC expansion the rest of the geometry block already uses
+;     (byte-identical on 8086, native movzx on 386). One remaining hand
+;     zero-extend of that form in the whole source.
+;   - DOCS: README brought to 3.66 (was stuck at 3.56); buffer size note
+;     corrected to the real 12 KiB BUFSZ; recent-fix table extended
+;     through 3.65/3.66. No dead procs/macros/variables beyond the
+;     deliberate pads (ZPAD/BSSPAD/svSpare/FILEEND/BMEMTOP).
+;   - CLEANUP: stamp <4VIEW366>, VMIN=66.
 ;
 ; 3.65 REGRESSION FIX ("Revisa el codigo a fondo. Ahora cuando haces End,
 ; empieza a cargar y cuando esta a punto de llegar al final se cuelga"):
@@ -4543,8 +4580,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.65
-VMIN        equ 65                       ; 3.65 End-hang fix (3.64 hoist revert); 3.64 full fresh pass; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
+VERMAJ      equ 3                       ; product version 3.67
+VMIN        equ 67                       ; 3.67 End @@epg true hoist via push DI; 3.66 full re-review (Init movzx; README); 3.65 End-hang fix (3.64 hoist revert); 3.64 full fresh pass; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -5706,7 +5743,7 @@ Init proc
         .elseif (al > LINES_VIS)
                 mov al,LINES_VIS
         .endif
-        xor ah,ah
+        movzx ax,al                     ; 3.66: SMART.INC (was xor ah,ah)
         mov linesVis,ax                 ; 3.17 FIX: no ring refresh here -
                                         ; ringN stays LINES_VIS in file mode
         ; 3.23: derived geometry for variable-width modes - the row
@@ -6932,23 +6969,23 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 mov bx,cx
                                 and bx,VPOSN-1          ; BX = slot(T-N)*4
                                 shl bx,2
-                                ; 3.65 FIX: this stop must be recomputed
-                                ; EVERY pass - the 3.64 hoist parked it in AX
-                                ; and the body's "mov ax,cache[si]" ate it
-                                ; after one iteration (cmp si,ax matched
-                                ; nothing; the ring walk spun forever - the
-                                ; End hang). No free register exists to park
-                                ; it in (AX/BX/CX:DX/SI walk the loop, DI:BP
-                                ; feed the finalize below, BL is on the
-                                ; stack), so the 3.63 loop-top recompute
-                                ; stays: ~39 clocks x up to ~48 lines per
-                                ; End, noise next to the walk that precedes
-                                ; it.
-@@epg:                          mov ax,cHead            ; the stop = the landing
-                                sub ax,linesVis         ; top's entry: exactly N
-                                and ax,CACHE_MSK        ; steps, no pre-walk entry
-                                shl ax,2                ; noted past the window
-                                cmp si,ax
+                                ; 3.67 PERF: the stop IS loop-invariant.
+                                ; 3.64 parked it in AX and the body ate it
+                                ; (End hang). 3.65 recomputed every pass
+                                ; because the register budget looked full
+                                ; (AX/BX/CX:DX/SI walk the loop, DI:BP hold
+                                ; the absolute count for the UNKNOWN
+                                ; finalize below, BL on the stack). DI is
+                                ; NOT used *inside* the loop - only its
+                                ; value must survive it. Push DI, park the
+                                ; stop there, restore after: the hoist is
+                                ; safe and the recompute cost is gone.
+                                push di
+                                mov di,cHead            ; stop = landing top
+                                sub di,linesVis         ; entry (exactly N
+                                and di,CACHE_MSK        ; steps, no pre-walk
+                                shl di,2                ; entry past window)
+@@epg:                          cmp si,di
                                 je @@epd
                                 mov ax,word ptr cache[si]
                                 mov word ptr vPos[bx],ax
@@ -6967,7 +7004,7 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 jb @@epg                ; over a 64-entry ring
                                 xor bx,bx
                                 jmp @@epg
-@@epd:
+@@epd:                          pop di                  ; restore count low
                                 .else
                                 ; 3.30 FIX: the ring is SHALLOW (a huge-line
                                 ; file where BACKSCAN covers < linesVis+1
@@ -12828,7 +12865,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW365>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW367>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot

@@ -1,4 +1,4 @@
-# 4VIEW 3.56
+# 4VIEW 3.67
 
 Turbo Vision–style text viewer for DOS, written in assembly (ASMC).
 
@@ -93,12 +93,12 @@ On every clean exit (including open errors):
 
 ## Architecture (short)
 
-- **Reader** — 16 KiB block buffer, `SeekSoft` in-block arithmetic, `RdLine` SWAR/pair scanners  
+- **Reader** — 12 KiB block buffer (`BUFSZ`), `SeekSoft` in-block arithmetic, `RdLine` SWAR/pair scanners  
 - **Line cache** — 64-entry ring of file offsets + tags (`vPos` / `vTag`) for fast Up/PgUp after End  
 - **View cache** — per-row slots for the visible page; hot Up/Dn slide VRAM and paint one row  
 - **End / Goto** — known-line path uses the ring; unknown runs `CountFull` / `WalkMax` with ESC abort and progress bar  
 
-## Recent fixes (3.50–3.56)
+## Recent fixes (3.50–3.67)
 
 | Ver | Summary |
 |-----|---------|
@@ -107,7 +107,18 @@ On every clean exit (including open errors):
 | 3.52 | End landing `vPos` note stored low then high (last page missing) |
 | 3.53–3.54 | 386 dword loads on scroll/search/End/DrwCnt hot paths |
 | 3.55 | Keyboard path: `KeyAvail`/`EatEsc` DS=40h; Done shows mouse |
-| 3.56 | Full review; Goto + DrwDn1 dword; this README |
+| 3.56 | Full review; Goto + DrwDn1 dword |
+| 3.57 | Full audit + critical End KNOWN ESC-abort fix; dead label removed |
+| 3.58 | Dead DoSearch hexMode guard; MousePoll 386 shl; Ctrl+Right LEA |
+| 3.59 | Binary boot skips text LoadFirst; DetectBinary in-place probe; unsigned column clamp |
+| 3.60 | DetectBinary 386 DEC/JNZ; full pass clean |
+| 3.61 | GoLine 386 ESI order fix + warm-start from vPos ring; WrCntRow 386 pair store |
+| 3.62 | smart.inc leverage (movzx, multi push/pop, MousePoll shifts) |
+| 3.63 | Init ring zeroed vPos+vTag (latent tag-0 junk); more movzx folds |
+| 3.64 | POS2CUR macro (15 sites); dead stores after Cpy; rIdx branchless wrap |
+| 3.65 | **Critical**: End `@@epg` note-walk stop hoist reverted (register not invariant → hang near EOF) |
+| 3.66 | Full re-review; Init `movzx` consistency; README current |
+| 3.67 | **End `@@epg` true hoist**: park stop in DI (pushed across loop); no hang class |
 
 ## License
 
