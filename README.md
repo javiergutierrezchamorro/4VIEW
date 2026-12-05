@@ -1,4 +1,4 @@
-# 4VIEW 3.67
+# 4VIEW 3.68
 
 Turbo Vision–style text viewer for DOS, written in assembly (ASMC).
 
@@ -23,7 +23,7 @@ Fast, small, and careful with the machine state: keyboard rate, Ctrl+C flag, BIO
 - **LFN** — long file names when the DOS supports them
 - **Idle sleep** — HLT while waiting for keys (low CPU); INT 28h keeps TSRs alive
 - **Key-repeat coalesce** — held keys drain the BIOS ring and paint once per burst
-- **Typematic boost** — 30 cps / 250 ms on AT+ after a safe proof that the BIOS get/set works; original rate restored on exit when proven
+- **Typematic boost** — 30 cps / 250 ms on AT+ after a safe proof that the BIOS get/set works; original rate restored on exit when proven. The keyboard is only reprogrammed once it has been silent (no IRQ1 for ~165 ms), and every send is checked against the BIOS transmit-error flag and resent
 - **Dual builds** — 8086 (`-0`) and 386+ (`-3`) from the same source
 
 ## Keys
@@ -87,7 +87,7 @@ On every clean exit (including open errors):
 3. Cursor shape and position  
 4. BIOS keyboard ring emptied (no typematic leftovers in the shell)  
 5. BIOS Break latch cleared  
-6. Original typematic delay/rate (only if Init proved the BIOS get)  
+6. Wait for the keyboard to go silent (ESC release / repeats), then the original typematic delay/rate (only if the startup probe proved the BIOS get; resent if the BIOS reports a transmit error)  
 7. Ctrl+C check flag restored  
 8. File handle closed  
 
@@ -98,7 +98,7 @@ On every clean exit (including open errors):
 - **View cache** — per-row slots for the visible page; hot Up/Dn slide VRAM and paint one row  
 - **End / Goto** — known-line path uses the ring; unknown runs `CountFull` / `WalkMax` with ESC abort and progress bar  
 
-## Recent fixes (3.50–3.67)
+## Recent fixes (3.50–3.68)
 
 | Ver | Summary |
 |-----|---------|
@@ -119,6 +119,7 @@ On every clean exit (including open errors):
 | 3.65 | **Critical**: End `@@epg` note-walk stop hoist reverted (register not invariant → hang near EOF) |
 | 3.66 | Full re-review; Init `movzx` consistency; README current |
 | 3.67 | **End `@@epg` true hoist**: park stop in DI (pushed across loop); no hang class |
+| 3.68 | **Keyboard slowdown after exit (~1 in 5 runs)**: the typematic probe/restore raced the break code of the key being released (Enter at launch, ESC at exit). New `KbQuiet` (temporary INT 9 counter, removed before returning) waits for keyboard silence; `KbSetup` runs after the first paint; `KbSet` checks `KB_ERR` and resends; Done flushes the ring after the wait |
 
 ## License
 
