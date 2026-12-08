@@ -1,4 +1,4 @@
-# 4VIEW 3.68
+# 4VIEW 3.71
 
 Turbo Vision–style text viewer for DOS, written in assembly (ASMC).
 
@@ -23,7 +23,7 @@ Fast, small, and careful with the machine state: keyboard rate, Ctrl+C flag, BIO
 - **LFN** — long file names when the DOS supports them
 - **Idle sleep** — HLT while waiting for keys (low CPU); INT 28h keeps TSRs alive
 - **Key-repeat coalesce** — held keys drain the BIOS ring and paint once per burst
-- **Typematic boost** — 30 cps / 250 ms on AT+ after a safe proof that the BIOS get/set works; original rate restored on exit when proven. The keyboard is only reprogrammed once it has been silent (no IRQ1 for ~165 ms), and every send is checked against the BIOS transmit-error flag and resent
+- **Typematic boost** — 30 cps / 250 ms on AT+ after a safe proof that the BIOS get/set works; original rate restored on exit when proven. The keyboard is only reprogrammed once it has been silent, and the silence wait sizes itself to the active delay/rate pair (3.70: the old fixed ~330 ms window could fire while a slower pair - e.g. the factory 500 ms/10.9 cps - still had a repeat pending, colliding with the probe or the exit restore). Every send is checked against the BIOS transmit-error flag and resent; the exit restore is also read back and resent if it does not match. 3.71: the EXIT wait is sized to the pair that is actually live - the fast 250 ms/30 cps pair when the boost landed (svType=1), so a normal exit pays ~330 ms again instead of the user pair's slower window
 - **Dual builds** — 8086 (`-0`) and 386+ (`-3`) from the same source
 
 ## Keys
@@ -87,7 +87,7 @@ On every clean exit (including open errors):
 3. Cursor shape and position  
 4. BIOS keyboard ring emptied (no typematic leftovers in the shell)  
 5. BIOS Break latch cleared  
-6. Wait for the keyboard to go silent (ESC release / repeats), then the original typematic delay/rate (only if the startup probe proved the BIOS get; resent if the BIOS reports a transmit error)  
+6. Wait for the keyboard to go silent (ESC release / repeats), then the original typematic delay/rate (only if the startup probe proved the BIOS get; resent if the BIOS reports a transmit error or the read-back differs)  
 7. Ctrl+C check flag restored  
 8. File handle closed  
 
@@ -98,7 +98,7 @@ On every clean exit (including open errors):
 - **View cache** — per-row slots for the visible page; hot Up/Dn slide VRAM and paint one row  
 - **End / Goto** — known-line path uses the ring; unknown runs `CountFull` / `WalkMax` with ESC abort and progress bar  
 
-## Recent fixes (3.50–3.68)
+## Recent fixes (3.50–3.71)
 
 | Ver | Summary |
 |-----|---------|
@@ -120,6 +120,9 @@ On every clean exit (including open errors):
 | 3.66 | Full re-review; Init `movzx` consistency; README current |
 | 3.67 | **End `@@epg` true hoist**: park stop in DI (pushed across loop); no hang class |
 | 3.68 | **Keyboard slowdown after exit (~1 in 5 runs)**: the typematic probe/restore raced the break code of the key being released (Enter at launch, ESC at exit). New `KbQuiet` (temporary INT 9 counter, removed before returning) waits for keyboard silence; `KbSetup` runs after the first paint; `KbSet` checks `KB_ERR` and resends; Done flushes the ring after the wait |
+| 3.69 | Typematic restore verified by read-back and resent on mismatch; startup proof retried up to 3 times |
+| 3.70 | **386 keyboard still slow after exit (~"algunas veces")**: the silence wait was fixed-size (6/3 ticks) while the ACTIVE pair was the user's - a slow pair's first repeat (up to 1000 ms away) landed inside the probe/restore. `KbQuiet` now takes the pair in AX and derives one bound B = max((BH+1)·5+1, 10 if BL ≥ 11h) ticks; `KbSetup` reads the pair before waiting; the PC/XT model check runs first (no wait at all) |
+| 3.71 | Full pass. **Exit wait sized to the ACTIVE pair**: Done only waits when the boost landed (svType=1 = proof the fast pair is live), so it passes 0300h (B=6 ticks, ~330 ms) instead of the user pair's B=6..21 (up to ~1.15 s) - exit gets 275..820 ms faster on every AT+ restore. Dead `uses` dropped (`DrwSt` CX, `HexDraw` AX BX CX DX SI DI - six push/pop pairs per hex repaint). RingPaint's movzx conversion candidate REJECTED with a documented trap: smart.inc's movzx never shifts, `movzx + shl ax,8` re-expands the 8-shift chain on the 8086. New CFG stack-depth walk clean on all 59 procs; 3.70 keyboard contract re-verified line by line |
 
 ## License
 

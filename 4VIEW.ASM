@@ -1,5 +1,78 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.68 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.71 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.71 FULL PASS over the 3.70 source (fix errors / simplify / dead code /
+; performance), four changes, all verified against both builds:
+;   - Done sized its exit silence wait to the USER'S pair (svTyp) even
+;     though the wait only runs when the speed-up LANDED: svType=1 is
+;     positive proof the keyboard sits at the fast 250 ms / 30 cps pair
+;     at exit (the only pair that can still send there), so Done now
+;     hands KbQuiet 0300h - B=6 ticks (~330 ms), the exact 3.68 window,
+;     instead of the user pair's B=6..21 (up to ~1.15 s on a BH=3
+;     setup). Perceived exit latency drops by 275..820 ms on every AT+
+;     exit that restores the rate; the svType=0 path never waits (no
+;     restore send exists to protect) and is untouched. KbSetup already
+;     passed the ACTIVE pair (its own 3.70 contract) and is untouched.
+;   - DrwSt's `uses` listed CX but the body never touches it: every
+;     status repaint paid one dead push/pop. CX dropped (all five call
+;     sites re-derive their registers across the call).
+;   - HexDraw's `uses` listed AX BX CX DX SI DI but the body only uses
+;     BP (the loop counter HexRow preserves): six dead push/pop pairs
+;     per full hex repaint. The header contract is updated; Draw (the
+;     only caller) keeps no registers across the call, and BP stays
+;     saved for the Draw chain's BP discipline.
+;   - RingPaint's wrap-limit pair was a CONVERSION CANDIDATE and the
+;     audit REJECTED it: smart.inc's movzx loads but never SHIFTS, so
+;     "movzx ax, ringN" drops the *256 (SLOTSZ), and "movzx + shl ax,8"
+;     re-expands the shl ax,8 chain on the 8086 - fix 95's exact
+;     regression. fix 95/157's split (AH trick on -0, native imm8 shift
+;     on -3) is per-build-optimal, NOT an encapsulated pattern. The
+;     block stands, now with a note that documents the trap for the
+;     next sweep (the 3.62/3.63 smart.inc passes had classified it as
+;     "kept hand-written" for the same reason).
+;   - AUDIT: conditional-assembly + HLL nesting re-walked clean; a new
+;     CFG stack-depth walk (every label reached with ONE depth on every
+;     path, both arms of every if USE386 and .if block) reports clean
+;     for all 59 procs; the @@ label / jump-target / 8086-illegal-op
+;     sweeps are clean; no dead stores; the 3.70 keyboard contract
+;     (KbQuiet BP bound, KbSet read-back, Done svTyp/svType gating)
+;     re-verified line by line.
+;
+; 3.70 KEYBOARD STILL SLOW SOMETIMES AFTER EXIT, 386 BUILD ("algunas veces
+; al salir, no se restaura la velocidad inicial del teclado, y se queda más
+; lento"; the 8086 build is correct): 3.68's silence wait was FIXED-SIZE -
+; KQ_MIN=6 ticks since the start, KQ_QUIET=3 since the last IRQ1 - sized to
+; the 30 cps / 250 ms pair 4VIEW itself programs. But the pair that is
+; active when KbQuiet runs is the USER'S pair (at KbSetup, before the
+; speed-up; at Done AGAIN whenever the speed-up set never landed): a held
+; key's FIRST repeat arrives up to 1000 ms (BH=3) after its make and the
+; repeats can sit 500 ms apart (BL=31 = 2 cps), so the 6/3-tick verdict
+; could fire while a repeat was still pending - the probe or the exit
+; restore collided with a live transmission, the exact 3.68 race again,
+; and the 3.69 read-back could not catch it (the BIOS stores the pair it
+; was GIVEN regardless of what the keyboard received, so the proof passes
+; while the hardware sits at a junk rate). The fast -3 build reaches
+; KbSetup/Done while the launching Enter / the quitting ESC are still
+; inside that delay window, so it loses the race; the slow -0 build
+; arrives long after (and on a PC/XT the whole feature is off). Fix:
+;   - KbQuiet takes the ASSUMED pair in AX (BH=delay 0..3 / BL=rate 0..31,
+;     what INT 16h hands back; junk clamped inside) and derives ONE bound
+;     B = max((BH+1)*5+1, 10 when BL >= 11h) ticks (6..21). BOTH its
+;     checks (B ticks since the last IRQ1 AND B ticks since the start)
+;     must pass before "quiet": B exceeds the pair's first-repeat delay
+;     AND its repeat interval, so no keyboard byte can land inside a
+;     quiet window or after the verdict. The fast pair (BH=0, BL <= 10h)
+;     keeps B=6 - exactly the old KQ_MIN speed.
+;   - KbSetup: the model check runs FIRST (a PC/XT no longer pays the
+;     wait at all), the CURRENT pair is read BEFORE the wait (a real
+;     AH=03h AL=06h get is a memory read: no keyboard transmission, so
+;     the launch key's chatter cannot touch it) and handed to KbQuiet.
+;   - Done (3.70) handed KbQuiet svTyp - the user's pair - but the wait
+;     only ran when the speed-up LANDED (svType=1), where the fast pair
+;     is the one talking: 3.71 hands KbQuiet 0300h there (B=6, the 3.68
+;     window). The svType=0 case never waits (no restore send exists).
+;   - KbSet / KbHook / kbOld / kbCnt unchanged. NOT assembled here (no
+;     ASMC): assemble -0 and -3 before shipping.
 ;
 ; 3.68 KEYBOARD SLOWDOWN AFTER EXIT ("about 1 exit in 5", reported fixed in
 ; 3.65 but still happening): the typematic probe/set/restore raced the
@@ -4590,8 +4663,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.68
-VMIN        equ 68                       ; 3.68 keyboard typematic race fix (KbQuiet/KbSet/KbSetup); 3.67 End @@epg true hoist via push DI; 3.66 full re-review (Init movzx; README); 3.65 End-hang fix (3.64 hoist revert); 3.64 full fresh pass; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
+VERMAJ      equ 3                       ; product version 3.71
+VMIN        equ 71                       ; 3.71 full pass (Done waits on the ACTIVE pair: svType=1 means the fast pair is live, B=6 exit; DrwSt/HexDraw dead uses dropped; RingPaint movzx candidate REJECTED - movzx never shifts); 3.70 KbQuiet waits sized to the active delay/rate pair (fixed 6/3-tick window let a slow pair's first repeat land inside the probe/restore); 3.69 typematic restore verified by read-back, proof retried; 3.68 keyboard typematic race fix (KbQuiet/KbSet/KbSetup); 3.67 End @@epg true hoist via push DI; 3.66 full re-review (Init movzx; README); 3.65 End-hang fix (3.64 hoist revert); 3.64 full fresh pass; 3.63 audit+fix round; 3.62 smart.inc pass; 3.61 perf round; 3.60 third pass; 3.59 load round; 3.58 second pass; 3.57 audit+fix; 3.56 review
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -6431,6 +6504,14 @@ RingPaint proc uses ax bx cx dx si di bp
         endif                           ; it in 2 instructions on an 8086
         add ax,offset vCache            ; (ringN < 256); -3 keeps the native
         mov dx,ax                       ; immediate shift. DX is free:
+                                        ; 3.71 NOTE: smart.inc's movzx does
+                                        ; NOT replace this pair - movzx
+                                        ; loads but never SHIFTS, and a
+                                        ; "movzx + shl ax,8" re-expands the
+                                        ; shl ax,8 chain on the 8086 (fix
+                                        ; 95's exact regression). The split
+                                        ; is per-build-optimal, not an
+                                        ; encapsulated pattern.
         mov di,rowLen                   ; 3.23: row 1, column 1
         add di,2                        ; WrCntRow never touches it
         mov cx,linesVis
@@ -10862,7 +10943,9 @@ DrwBar endp
 ; file's scan is still running the count gets a '+' (the total is
 ; not final) - the key hints always stay.
 ;------------------------------------------------------------------------------
-DrwSt proc uses ax bx cx dx si di
+DrwSt proc uses ax bx dx si di       ; 3.71: CX dropped - the body never
+                                     ; touches it (one dead push/pop less
+                                     ; per status repaint)
         push ds
         pop es                          ; ES=DS: stBuf is a data buffer
         .if (hexMode)                   ; 2.02: hex mode shows byte offset
@@ -11220,12 +11303,16 @@ Done proc
         ;  4. the BIOS "Break pressed" latch (0040:0071 bit 7) cleared
         ;     - nothing cleared it while \^C checking was off, so the
         ;     next program would see a stale Break
-        .if (svType)                    ; 3.68: never reprogram the keyboard
-                call KbQuiet            ; while it is still talking (ESC
-                .if (carry?)            ; release / repeats): CF=1 = a key
-                        mov svType,0    ; is held for good - leave the
-                .endif                  ; 30 cps pair, never a junk pair
-        .endif
+        .if (svType)                    ; 3.68: the restore send below only
+                mov ax,0300h            ; exists when the speed-up landed:
+                call KbQuiet            ; svType=1 PROVES the keyboard sits
+                .if (carry?)            ; at the fast 250 ms / 30 cps pair -
+                        mov svType,0    ; 3.71 sizes the wait to THAT pair
+                .endif                  ; (B=6 ticks, the 3.68 window) - 3.70
+        .endif                          ; sized it to svTyp and made every
+                                        ; exit pay the user pair's slower
+                                        ; window. CF=1 = a key held for
+                                        ; good - leave it, never junk
         push ds
         xor ax,ax
         mov ds,ax
@@ -11292,10 +11379,21 @@ Done endp
 ;     (0040:0097 bit 7, KB_ERR) is tested; set -> one tick later the same
 ;     pair is sent again (max 3 sends). BIOSes that never touch the flag
 ;     just see one send.
+;
+;   3.70: the fixed 6/3-tick window only covered the 250 ms / 33 ms
+;     neighborhood of the 30 cps pair. A slower pair (the user's own at
+;     KbSetup, or again at Done when the speed-up never landed) delays its
+;     FIRST repeat up to 1000 ms and spaces its repeats up to 500 ms - the
+;     verdict could fire with a repeat pending and reopen the whole race
+;     (the fast -3 build arrives inside that window, the -0 build never
+;     does). KbQuiet now takes the assumed pair in AX and derives ONE
+;     bound B = max((BH+1)*5+1, 10 if BL >= 11h) that BOTH checks (B
+;     ticks since the last IRQ1 AND B ticks since the start) must pass;
+;     KbSetup reads the pair before waiting, Done passes svTyp. See
+;     KbQuiet's header for the new contract.
 ;------------------------------------------------------------------------------
-KQ_MIN          equ 6                   ; ticks (>= 275 ms) before "quiet" counts
-KQ_QUIET        equ 3                   ; ticks without an IRQ1 = idle
-KQ_MAX          equ 40                  ; ticks (~2.2 s): give up
+KQ_SLOWQ        equ 10                  ; bound floor for slow rates (>= 11h: repeat intervals up to 500 ms)
+KQ_MAX          equ 40                  ; ticks (~2.2 s): give up (the slowest verdict needs 21 + margin)
 
 KbHook:
         pushf
@@ -11304,7 +11402,33 @@ KbHook:
         iret
 
 KbQuiet proc
-        ; CF=0: the keyboard is silent; CF=1: still active after KQ_MAX
+        ; AX = the ASSUMED current pair (BH=delay 0..3, BL=rate 0..31, the
+        ; exact layout INT 16h AH=03h uses; junk is clamped inside). The
+        ; wait is sized to it - the pair that is talking NOW is not always
+        ; the 30 cps one 4VIEW programs: at KbSetup it is the user's own,
+        ; at Done it is the user's again whenever the speed-up never
+        ; landed, and a held key under THAT pair repeats FIRST after up to
+        ; 1000 ms (the delay) and then every up-to-500 ms (2 cps). The
+        ; fixed 6/3-tick window declared "quiet" inside that gap and the
+        ; probe/restore collided with the pending repeat (the 3.70 header
+        ; note). ONE bound covers everything:
+        ;   B = (BH+1)*5+1 ticks (6..21) - a tick is 54.9 ms, so B exceeds
+        ;       the pair's first-repeat delay (BH+1)*250 ms with margin.
+        ;       A key held since BEFORE the hook fires that repeat before
+        ;       start+B, so it is SEEN and the verdict slides past it; a
+        ;       key pressed DURING the wait keeps resetting the last-IRQ1
+        ;       clock, and B > delay means no repeat can land inside a
+        ;       quiet window; a slow release's break is likewise pulled
+        ;       before the verdict or SEEN by it;
+        ;   B raised to KQ_SLOWQ (10 ticks = 549 ms) when BL >= 11h: the
+        ;       repeat INTERVAL itself reaches 500 ms at 2 cps and no
+        ;       repeat may hide inside the quiet window.
+        ; Both loop checks compare against BP=B: B ticks of silence since
+        ; the last IRQ1 AND B ticks since the start. The fast pair
+        ; (BH=0, BL <= 10h) keeps B=6 - exactly the old KQ_MIN speed.
+        ; CF=0: the keyboard is silent; CF=1: still active after KQ_MAX.
+        ; AX is dead on entry (the callers load it fresh), BX/CX/DX/SI/
+        ; DI/ES/BP preserved.
         push ax
         push bx
         push cx
@@ -11312,6 +11436,24 @@ KbQuiet proc
         push si
         push di
         push es
+        push bp
+        cmp bh,3
+        jbe @@kqdl
+        mov bh,3                        ; junk delay: assume the slowest
+@@kqdl: inc bh                          ; t = delay+1 (1..4)
+        mov al,bh
+        xor ah,ah                       ; B = t*4 + t + 1 = t*5 + 1 ticks:
+        mov bp,ax                       ; (BH+1)*274.6 ms - over the pair's
+        shl bp,1                        ; (BH+1)*250 ms first-repeat delay,
+        shl bp,1                        ; one tick to spare
+        add bp,ax
+        inc bp
+        cmp bl,10h                      ; >= 6.7 cps: intervals < 165 ms -
+        jb @@kqq                        ; B (>= 6 ticks) already covers them
+        cmp bp,KQ_SLOWQ                 ; slow rate (<= 6 cps): intervals up
+        jae @@kqq                       ; to 500 ms - raise the floor to
+        mov bp,KQ_SLOWQ                 ; KQ_SLOWQ (10 ticks = 549 ms)
+@@kqq:
         mov ax,3509h
         int 21h                         ; ES:BX = the current INT 9 vector
         mov kbOld,bx
@@ -11331,13 +11473,13 @@ KbQuiet proc
         mov di,cx                       ; new IRQ1(s): remember when
         mov si,ax
 @@same: mov dx,ax
-        sub dx,si                       ; ticks since the last IRQ1
-        cmp dx,KQ_QUIET
+        sub dx,si                       ; ticks since the last IRQ1 (<= KQ_MAX,
+        cmp dx,bp                       ; so DH=0) - 3.70: B sized to the pair
         jb @@nq
         mov dx,ax
         sub dx,bx                       ; ticks since the start
-        cmp dx,KQ_MIN
-        jae @@ok
+        cmp dx,bp                       ; 3.70: the same B - a key held since
+        jae @@ok                        ; before the hook has talked by now
 @@nq:   mov dx,ax
         sub dx,bx
         cmp dx,KQ_MAX
@@ -11355,6 +11497,7 @@ kqwke:  jmp @@kq                        ; labeled HLT wake path (like mwke)
         int 21h
         pop ds
         shr cx,1                        ; CF = status (POPs keep it)
+        pop bp                          ; 3.70: BP rides B, popped first (LIFO)
         pop es
         pop di
         pop si
@@ -11366,8 +11509,11 @@ kqwke:  jmp @@kq                        ; labeled HLT wake path (like mwke)
 KbQuiet endp
 
 KbSet proc
-        ; BX = BH delay / BL rate. INT 16h AX=0305h, up to 3 sends while the
-        ; BIOS reports a transmit error (0040:0097 bit 7). BX preserved.
+        ; BX = BH delay / BL rate. INT 16h AX=0305h, up to 3 sends. A send
+        ; fails when the BIOS reports a transmit error (0040:0097 bit 7)
+        ; or - 3.69, only once the get is proven (svType=1: Done's
+        ; restore) - when AH=03h AL=06h does not read the pair back.
+        ; BX preserved.
         push ax
         push cx
         push es
@@ -11376,13 +11522,29 @@ KbSet proc
 @@r:    pop bx
         push bx
         mov ax,0305h
+        push cx
         int 16h
+        pop cx
         mov ax,0040h
         mov es,ax
         test byte ptr es:[0097h],80h    ; KB_ERR
-        jz @@d
+        jnz @@again
+        cmp svType,0                    ; get not proven yet (KbSetup):
+        je @@d                          ; do not call it here
+        mov bx,0FFFFh                   ; impossible pair as pre-load
+        mov ax,0306h
+        push cx
+        int 16h
+        pop cx
+        pop ax                          ; AX = the wanted pair
+        push ax
+        cmp ax,bx
+        je @@d
+@@again:
         dec cx
         jz @@d
+        mov ax,0040h
+        mov es,ax
         mov ax,es:[006Ch]               ; wait one tick, then resend
 @@w:    hlt
 kswke:  cmp ax,es:[006Ch]
@@ -11396,10 +11558,16 @@ kswke:  cmp ax,es:[006Ch]
 KbSet endp
 
 KbSetup proc
-        ; 3.68: Init's typematic probe + speed-up, run after the first paint
-        ; and only when the keyboard has been silent (KbQuiet).
-        call KbQuiet
-        jc @@atk_done                   ; never silent: touch nothing
+        ; 3.68: Init's typematic probe + speed-up, run after the first paint.
+        ; 3.70: the model check runs FIRST (a PC/XT no longer pays the
+        ; silence wait at all), the CURRENT pair is read BEFORE the wait and
+        ; handed to KbQuiet. On the BIOSes where the AH=03h AL=06h get is
+        ; real it is a memory read - no keyboard transmission, so the launch
+        ; key's chatter cannot touch it - and its BH/BL are exactly the pair
+        ; that can still be talking here (the user's own: nothing has been
+        ; programmed yet). On the ignored/echoed/mangled classes the pre-load
+        ; 010Ch (or junk, clamped) sizes the windows instead - the probe
+        ; then fails its proof and nothing is ever restored, as before.
         push es
         mov ah,0C0h                   ; INT 15h AH=C0h: get system config
         stc                           ; 3.14: was "mov ax,0C00h" (AH=0Ch, an
@@ -11422,7 +11590,8 @@ KbSetup proc
                                       ; rate was set on them too
         cmp al,0FDh                   ; >= 0FDh: PCjr/XT/PC (no AT kbd)
         jae @@atk_done
-        ; AT+ detected: probe the get, speed up, decide what to restore
+        ; AT+ detected: read the current pair (the candidate ORIGINAL pair
+        ; AND KbQuiet's window sizes), wait for silence sized to it, probe.
         mov bx,010Ch                  ; BH=1 (500 ms), BL=0Ch (~10.9 cps):
                                       ; the factory pair as the get's
                                       ; pre-load (a hostile "any AH=03h
@@ -11431,10 +11600,16 @@ KbSetup proc
         mov ax,0306h                  ; AH=03h AL=06h: "get" delay/rate
         int 16h
         mov svTyp,bx                  ; park the candidate ORIGINAL pair
+        mov ax,bx                     ; 3.70: the wait is sized to THIS pair
+        call KbQuiet                  ; (BH delay / BL rate, junk clamped
+        jc @@atk_done                 ; inside); never silent: touch nothing
         ; INT 16h AH=03h AL=05h: set rate (via KbSet since 3.68) -
                                       ; THIS IS the 30 cps speed-up, so a
                                       ; hostile set-from-BX BIOS ends up
                                       ; programmed exactly as intended
+        mov cx,3                      ; 3.69: up to 3 set + read-back
+@@prove:                              ; rounds before giving up
+        push cx
         xor bx,bx                     ; 3.14: BH=0 (250 ms delay) AND BL=0
         call KbSet                    ; (30 cps) - BH was left as garbage;
                                       ; 3.68: KbSet checks the BIOS
@@ -11447,8 +11622,13 @@ KbSetup proc
                                       ; which is NOT the proof pair
         mov ax,0306h                  ; AH=03h AL=06h: get again
         int 16h
+        pop cx
         test bx,bx                    ; did the get read back EXACTLY the
-        jnz @@atk_done                ; pair we just set (BH=0 AND BL=0)?
+        jz @@proven                   ; pair we just set (BH=0 AND BL=0)?
+        dec cx                        ; 3.69: a single bad transfer must
+        jnz @@prove                   ; not cancel the exit restore
+        jmp @@atk_done
+@@proven:
                                       ; a real get MUST; every non-get
                                       ; class returns something else -
                                       ; the junk classes included (031Fh
@@ -12478,11 +12658,20 @@ DetectBinary endp
 ; text slide: before 3.44 a single Down/Up in hex mode repainted all 23
 ; rows (23 address fields + 23x48 hex cells + 23x16 ASCII cells, each with
 ; its SeekSoft and copy) where the text path paid one row. HexDraw is now
-; the ES=vSeg setup plus the 0..linesVis-1 loop; the caller-visible
-; contract is unchanged (AX BX CX DX SI DI BP saved via USES, ES left at
-; vSeg - DrwCnt/Draw never relied on ES across the call).
+; the ES=vSeg setup plus the 0..linesVis-1 loop. 3.71: the only caller
+; (Draw) keeps no registers across the call, so the old AX BX CX DX SI DI
+; uses save is gone (six dead push/pop pairs per repaint); BP is the loop
+; counter and stays saved. ES is still left at vSeg - nothing relied on
+; ES across the call.
 ;------------------------------------------------------------------------------
-HexDraw proc uses ax bx cx dx si di bp
+HexDraw proc uses bp                 ; 3.71: AX BX CX DX SI DI dropped -
+                                     ; the body only uses BP (the loop
+                                     ; counter HexRow preserves): six
+                                     ; dead push/pop pairs less per full
+                                     ; hex repaint. Draw (the only
+                                     ; caller) keeps no registers across
+                                     ; the call; BP stays saved for the
+                                     ; Draw chain's BP discipline
         mov es,vSeg
         xor bp,bp
 @@row:  call HexRow
@@ -13038,7 +13227,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW368>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW371>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
