@@ -1,5 +1,19 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.71 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.75 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.75 MECHANICAL AUDIT (symbols / blocks / reachability), one change:
+;   - AUDIT: all 56 procs have >= 1 call; every data label, equate and
+;     macro is referenced; 0 unused @@ labels; every @F has a following
+;     @@:; .if/.endif, if/endif, .while/.endw, proc/endp, macro/endm all
+;     balanced; no unreachable code after jmp/ret (the one .case hit is
+;     a dispatch arm); no write-only state beyond the documented pads.
+;   - DEAD STORE: DoSearch re-set wDest at @@done and @@abort - dead,
+;     the entry store holds for the whole proc (RdLine only reads wDest;
+;     nothing in the scan path writes it; every later RdLine caller
+;     re-sets it). -6 bytes, both builds, zero behavior change.
+;   - COSMETIC: the header banner still said "4VIEW 3.71" (stale since
+;     the 3.72..3.74 comment-only rounds).
+;   - CLEANUP: stamp <4VIEW375>, VMIN=75.
 ;
 ; 3.74 FULL AUDIT after 3.73 typematic removal:
 ;   - AUDIT: every proc/macro still referenced; state block fully live
@@ -4687,8 +4701,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.74
-VMIN        equ 74                       ; 3.74 full audit after typematic removal: no logic defects, no dead procs/macros/state (beyond intentional pads ZPAD/BSSPAD/svSpare/FILEEND/BMEMTOP), keyboard path minimal (BIOS ring + HLT), structure/alignment re-verified. Previous: 3.73 removed all typematic reprogramming.
+VERMAJ      equ 3                       ; product version 3.75
+VMIN        equ 75                       ; 3.75 dead-store sweep: DoSearch's re-stores of wDest at @@done/@@abort deleted (nothing between the entry store and the exits writes it). Previous: 3.74 full audit, no logic defects, no dead procs/macros/state.
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -12062,7 +12076,14 @@ DoSearch proc uses bx cx dx si di bp
                 call RdLine           ; (consume-only; EOF falls out below)
                 mov cntMode,0
         .endif
-        mov wDest,offset lBuf
+        mov wDest,offset lBuf           ; 3.75: covers the WHOLE proc - nothing
+                                        ; between here and the exits writes it
+                                        ; (RdLine only reads it, MatchStr/
+                                        ; KeyAvail/EatEsc/SeekSoft/ShowProg
+                                        ; never touch it, and every later
+                                        ; RdLine caller re-sets it), so the
+                                        ; old re-stores at @@done and @@abort
+                                        ; were dead (6 bytes, both builds)
         SET32 srLine,0FFFFh,0FFFFh       ; the match line waits in MEMORY (250)
 @@l:    test di,0Fh                     ; 3.14: poll the key ring every 16th
         jnz @@cont                      ; line only (WalkMax's cadence) - it
@@ -12108,8 +12129,7 @@ DoSearch proc uses bx cx dx si di bp
         @@sk1:
         .endif
         jmp @@l
-@@done: mov wDest,offset lBuf
-        cmp word ptr srLine,0FFFFh      ; the 32-bit sentinel test (250)
+@@done: cmp word ptr srLine,0FFFFh      ; the 32-bit sentinel test (250)
         jne @@found
         cmp word ptr srLine+2,0FFFFh
         je @@nf
@@ -12127,8 +12147,7 @@ DoSearch proc uses bx cx dx si di bp
         mov scanning,0                  ; 3.24: view gauge from here on
         mov al,1
         ret
-@@abort:mov wDest,offset lBuf
-        RESTPOS srSave                ; fix 175: re-anchor on the old view
+@@abort:RESTPOS srSave                ; fix 175: re-anchor on the old view
         call SeekSoft
         call ShowProg                 ; 3.21: the scan's FillBuf left the
         xor al,al                     ; 20-cell bar mid-walk - repaint it
@@ -12868,7 +12887,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW374>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW375>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
