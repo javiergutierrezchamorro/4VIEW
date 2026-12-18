@@ -1,5 +1,85 @@
 ;------------------------------------------------------------------------------
-; 4VIEW 3.75 - Turbo Vision style text viewer for DOS (ASMC)
+; 4VIEW 3.76 - Turbo Vision style text viewer for DOS (ASMC)
+;
+; 3.77 STDIN SPILL TO TEMP FILE - the ring's scrollback limit, removed:
+;   - FIXED (the report: "TYPE 4VIEW.ASM | 4VIEW.COM reaches the end
+;     (13000 lines) but scrolling up stops at ~11000"): a pipe cannot
+;     be seeked, so the 3.76 ring was the ONLY scrollback - and its
+;     2048 slots hold 2048 lines; everything above the window's entry
+;     point is gone forever (the near fallback: 64). StdinSpill (Init,
+;     top) now COPIES the whole pipe ONCE to 4VIEWnnn.TMP in the CWD
+;     (AH=3Ch create; the name carries AH=2Ch's hundredths so two
+;     concurrent pipes rarely share it; blocks ride bBuf, 12 KiB per
+;     DOS call), closes it, reopens it read-only into hFile, and flips
+;     isFile=1: the session becomes a plain FILE session - End, Home,
+;     Goto, search and the position gauge work over the ENTIRE stream,
+;     any size, exactly as a named file. fName gets the temp's own
+;     name (title/status show 4VIEWnnn.TMP). Done unlinks it after
+;     closing the read handle (spillDel=1 marks it ours). ANY failure
+;     (create/write/reopen: full disk, read-only CWD) leaves isFile=0
+;     and arms the 3.76 ring - the old streamed behavior, never worse.
+; 3.76 STDIN SCROLLBACK RING + the 231-class STDIN gates it flushed out:
+;   - FIXED (the report: "scrolled to the end, only ~3 pages of Up"):
+;     the STDIN ring was the near vCache's RSLOTS (64) slots - the 64K
+;     COM segment cannot grow it (3.17: 96 slots already collided with
+;     the 50-row buffers). A COM owns EVERY paragraph DOS mapped it,
+;     though: the MCB chain runs from the PSP to the segment at
+;     PSP:[2], so the memory past the first 64 KiB is ours and nothing
+;     else can claim it. RingInit (STDIN boot) puts the ring there:
+;     ringSeg = DS+1000h, ringN = the largest power of two of 256-byte
+;     slots that fits (cap 2048: the slot address is the 16-bit ADD
+;     ringSeg + slot*16 and an ADD wraps - the top slot must satisfy
+;     DS+1000h+(ringN-1)*16 <= 0FFFFh, guarded at DS <= 700Fh; 2048
+;     slots = 512 KiB = 89 pages at 80x25, 42 at 50 rows). Low-memory blocks
+;     (LOADFIX-style) fall back to the NEAR ring addressed as its own
+;     paragraph (RingInit rounds vCache's paragraph index at runtime -
+;     the assembly-time pad hit ASMC's A2026): 3.75's exact 64
+;     lines, no behavior change. Slots are addressed ringSeg +
+;     slot*16:0 (slot*256 bytes is always paragraph aligned), so
+;     RingRd/RingWr ship every painted/parsed row through lBuf - the
+;     painters keep their DS:SI contract, RdLine keeps its near store
+;     target. The far block is NOT cleared (DOS hands it over as-is),
+;     so RingPaint blank-guards rows at/past totLines and FillStdin
+;     now grows totLines per line read (a slot is only read after the
+;     line that owns it was parsed into it - exactly what the cleared
+;     near ring produced, but without the 64 KiB startup clear).
+;     3.76c FIX (the "DIR | 4VIEW.COM paints nothing" report): FillStdin
+;     and ScrDn wrote line j into slot j-1 while RingPaint read line j
+;     from slot j - every view shifted up one line with the bottom row
+;     on an unwritten slot. Both writers now advance rIdx BEFORE the
+;     RingWr call, so line j lands in slot j mod ringN exactly as the
+;     painter reads it (slot 0 stays unused until the ring wraps).
+;     3.76c FIX 2 (curLine stayed 0 after the boot fill): the first
+;     paint walked slots 0..N (slot 0 never written) - the top row
+;     blanked and every row showed the line one above its number.
+;     FillStdin now SET32 curLine,1,0 on exit: the view top is line 1.
+;     3.76c FIX 3 (THE empty content window, both builds): RingPaint's
+;     STDIN loop called WrCntRow right after RingRd, but RingRd CLOBBERS
+;     DI (its REP MOVSW ends at lBuf+256) - every content row painted
+;     at B800:48AC, past the 4 KiB text page, so the window stayed
+;     blank while title/frame/bar/status showed. The loop now reloads
+;     DI=BP (the row base) before WrCntRow, as DrwUp1/DrwDn1 always
+;     did. Verified running under emulation: rows 1..23 show lines
+;     1..23 in order.
+;     Verified running under a real ASMC build: the first view shows
+;     lines 1..N in order.
+;   - FIXED (Goto on a piped STDIN, fix 231's class): case 22h ran the
+;     WalkMax walk on a pipe - reading through RdLine CONSUMES the
+;     stream, so G desynced ring and frontier from curLine (every
+;     later Down showed the wrong text). The arm is isFile-gated like
+;     the bookmarks (231); STDIN answers AL=0, no prompt.
+;   - FIXED (wrap toggle on a piped STDIN): the W handler reset
+;     curLine=0 while the ring only holds the LAST ringN lines - rows
+;     painted overwritten-slot garbage until the frontier. STDIN now
+;     lands on the oldest KEPT line (totLines-ringN, the Home idiom);
+;     the file branch still recounts from BOF.
+;   - FIXED (empty pipe): FillStdin marks eofSeen when the boot read
+;     proves EOF - the status showed the honest "Line 1/0 100%"
+;     instead of the curLine+linesVis estimate forever.
+;   - STALE COMMENTS: "46-slot ring"/"mod 46" leftovers in ScrUp,
+;     ScrDn, DrwDn1 and Main's header (the 2.x ring size; 64 since
+;     3.17, ringN runtime since 3.76); ringN's data comment.
+;   - CLEANUP: stamp <4VIEW376>, VMIN=76.
 ;
 ; 3.75 MECHANICAL AUDIT (symbols / blocks / reachability), one change:
 ;   - AUDIT: all 56 procs have >= 1 call; every data label, equate and
@@ -4701,8 +4781,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.75
-VMIN        equ 75                       ; 3.75 dead-store sweep: DoSearch's re-stores of wDest at @@done/@@abort deleted (nothing between the entry store and the exits writes it). Previous: 3.74 full audit, no logic defects, no dead procs/macros/state.
+VERMAJ      equ 3                       ; product version 3.77
+VMIN        equ 77                      ; 3.77 STDIN spill to temp file: the pipe is copied once to 4VIEWnnn.TMP and viewed as a file - unlimited scrollback (End/Home/Goto) on any stream size; the 3.76 ring stays as the failure fallback. Previous: 3.76c fixes (slot off-by-one, curLine=1, RingPaint's RingRd-clobbered DI).
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -4777,14 +4857,20 @@ LBUFCAP     equ 254                     ; chars kept per line: the 256-byte
                                         ; runtime; visCols and hWinMax are
                                         ; variables now, and hWinMax's own
                                         ; definition tells the whole story)
-RSLOTS      equ 64                      ; STDIN scrollback slots (3.17
-                                        ; fix: 96 slots did not fit the
-                                        ; 64K COM segment together with
-                                        ; the 50-row buffers - the tail
-                                        ; of the chain wrapped onto the
-                                        ; code). 64 >= 2x the 23-row view.
-                                        ; uses 0..linesVis-1; STDIN uses all
-                                        ; as scrollback ring (~2x max view)
+RSLOTS      equ 64                      ; STDIN scrollback slots: the NEAR
+                                        ; fallback's size (3.17 fix: 96
+                                        ; slots did not fit the 64K COM
+                                        ; segment together with the 50-row
+                                        ; buffers - the tail of the chain
+                                        ; wrapped onto the code). 64 >= 2x
+                                        ; the 23-row view. 3.76: the boot
+                                        ; ring is sized by RingInit - the
+                                        ; far ring beyond the 64K segment
+                                        ; runs to 2048 slots (power of two);
+                                        ; this near size only when the COM's
+                                        ; block ends inside the first 64 KiB.
+                                        ; File mode still uses vCache slots
+                                        ; 0..linesVis-1 (ringN = LINES_VIS)
 SLOTSZ      equ 256                     ; slot bytes: LBUFCAP chars + NUL
                                         ; + length byte; 256 keeps the
                                         ; AH-trick slot addressing alive
@@ -5640,6 +5726,99 @@ ParseCmd proc
 ParseCmd endp
 
 ;------------------------------------------------------------------------------
+; StdinSpill - 3.77: the STDIN scrollback limit removed the honest way.
+; A pipe cannot be seeked: ScrUp beyond the ring's slots has nothing to
+; show, so a "TYPE big | 4VIEW" walk stopped rising once the ring's
+; window scrolled off (the ~11000-line wall of the 2048-slot far ring,
+; earlier with TSRs eating memory). Instead of growing RAM rings, the
+; pipe is COPIED ONCE to a temp file and the viewer becomes a plain
+; file viewer of it: End/Home/Goto/search work on the whole stream,
+; any size. AH=3Ch creates 4VIEWnnn.TMP in the CWD (the name carries
+; AH=2Ch's hundredths so concurrent 4VIEWs rarely share it), the copy
+; rides bBuf in BUFSZ blocks (read AH=3Fh handle 0, write AH=40h), the
+; handle closes, the path is REOPENED read-only into hFile - and the
+; boot continues exactly as the file path: isFile=1, ringN=LINES_VIS,
+; vCache clear, LoadFirst capture. spillDel=1 marks the file as OURS;
+; Done unlinks it at exit (AH=41h) after the read handle closes.
+; ANY failure (create, write, reopen) leaves the ring fallback armed:
+; isFile stays 0, RingInit runs as in 3.76, and the session works the
+; old way - a disk-full or read-only CWD must never cost the view.
+; Clobbers AX BX CX DX SI DI flags; ES untouched (Init wants DS=ES).
+;------------------------------------------------------------------------------
+StdinSpill proc
+        ; --- name the temp: stamp sTmpNam[5..7] = AH=2Ch's hundredths
+        mov ah,2Ch                        ; get time - CH:CL=hh:mm, DH:DL=ss:cc
+        int 21h
+        mov al,dl                         ; DL = hundredths 0..99
+        aam                               ; AL = dl/10, AH = dl mod 10
+        add ax,"00"                       ; two ASCII digits
+        mov byte ptr sTmpNam[7],al        ; ones
+        mov byte ptr sTmpNam[6],ah        ; tens
+        mov byte ptr sTmpNam[5],"0"       ; hundreds: dl<100, "0" always
+        ; --- create it (AH=3Ch truncates a same-name leftover - the
+        ; previous crash's file must not leak INTO this view)
+        xor cx,cx                         ; normal attributes
+        mov dx,offset sTmpNam
+        mov ah,3Ch
+        int 21h
+        jc @@fail                         ; full disk / read-only CWD
+        mov hSpill,ax                     ; the write handle
+        mov bx,ax
+@@copy:  ; --- one BUFSZ block: STDIN (handle 0) -> bBuf -> temp
+        mov ah,3Fh
+        xor bx,bx                         ; STDIN
+        mov cx,BUFSZ
+        mov dx,offset bBuf
+        int 21h
+        jc @@cfail                        ; reader error: drop the spill
+        test ax,ax                        ; AX = 0: the pipe ended
+        jz @@done
+        mov cx,ax                         ; write exactly what came
+        xchg bx,hSpill                    ; BX = the temp (save STDIN's 0)
+        mov dx,offset bBuf
+        mov ah,40h
+        int 21h
+        xchg bx,hSpill                    ; BX = 0 again for the next read
+        jc @@cfail                        ; disk full mid-copy
+        cmp ax,cx                         ; short write: treat as full
+        jne @@cfail
+        jmp @@copy
+@@done:  ; --- close the temp, reopen it as the VIEW's file
+        mov bx,hSpill
+        mov ah,3Eh
+        int 21h
+        mov hSpill,0
+        mov dx,offset sTmpNam
+        mov ax,3D00h                      ; read-only, share-compat
+        int 21h
+        jc @@fail                         ; vanished: the ring fallback
+        mov hFile,ax                      ; the file viewer's handle
+        mov spillDel,1                    ; Done must unlink it
+        mov byte ptr isFile,1             ; the flip: everything downstream
+        push si                           ; takes the FILE path. fName gets
+        push di                           ; the temp's name too (BSS holds
+        mov si,offset sTmpNam             ; junk until written: the title,
+        mov di,offset fName               ; "Loading..." and About must show
+@@dn:   lodsb                             ; what the view really reads, and
+        stosb                             ; FullPath below resolves it)
+        test al,al
+        jnz @@dn
+        pop di
+        pop si
+        ret
+@@cfail: ; --- the copy broke: close the partial temp, remove it
+        mov bx,hSpill
+        mov ah,3Eh
+        int 21h
+        mov hSpill,0
+        mov dx,offset sTmpNam
+        mov ah,41h
+        int 21h                           ; best effort - it may be 0 bytes
+@@fail:  ; --- any failure: the ring fallback (3.76 behavior)
+        ret
+StdinSpill endp
+
+;------------------------------------------------------------------------------
 ; Init - zero state, save screen+cursor, set video, paint the static
 ; chrome FIRST (fix 30), then open the file, resolve its full path,
 ; count the lines ("Loading <full path>..." on the status bar) and
@@ -5653,6 +5832,24 @@ Init proc
         mov cx,offset zEnd - offset zStart
         xor ax,ax
         rep stosb
+        ; 3.77: THE STDIN SPILL runs right after the state clear and
+        ; BEFORE the ring-pick .if (isFile) below: a piped/redirected
+        ; STDIN is copied whole to a temp file (see StdinSpill) and the
+        ; session becomes a plain FILE session - unlimited End/Home/
+        ; Goto/search over the entire stream, where the 3.76 ring capped
+        ; the upward walk at its slots (~2048 lines far / 64 near - the
+        ; "cannot scroll past ~11000" wall). The call must run AFTER the
+        ; REP STOSB clear (it stores the temp's read handle in hFile,
+        ; INSIDE the cleared zStart..zEnd block - spillDel/hSpill live
+        ; past zEnd, but the handle does not) and BEFORE the ring pick
+        ; (a successful spill flips isFile to 1, so the block below takes
+        ; the FILE arm: ringN=LINES_VIS + the vCache clear; a failed one
+        ; leaves isFile 0 and the ring arm runs the honest 3.76 fallback
+        ; - never worse. NOTE: isFile itself sits past zEnd, so both the
+        ; clear and the flip are safe).
+        .if (!isFile)
+                call StdinSpill
+        .endif
         ; vCache is the one bulk buffer whose zeros are load-bearing
         ; (fix 97): the EOF rows of short files, STDIN slots below the
         ; first fill and ring slots beyond a short pipe must paint as
@@ -5660,8 +5857,8 @@ Init proc
         ; read and lives past the image (fix 115), so the COM file
         ; carries none of it
         ; the merged view buffer (fix 85): file mode paints slots 0..22
-        ; (the mod-23 view cache), STDIN turns all 46 slots into its
-        ; scrollback ring
+        ; (the mod-48 view cache), STDIN turns the ring into its
+        ; scrollback - near (all 64 vCache slots) or far (3.76)
         .if (isFile)
                 mov ringN,LINES_VIS     ; 3.17 FIX: the file-mode ring is the
                                         ; compile-time slot count, NOT the
@@ -5678,15 +5875,29 @@ Init proc
                                         ; ringN >= linesVis at every height,
                                         ; so RingPaint still covers the view;
                                         ; the vCache clear covers 48 slots.
-.else
-                mov ringN,RSLOTS
-.endif
-        mov di,offset vCache
-        mov ah,byte ptr ringN
-        xor al,al                       ; CX = ringN*256 (fix 119: file mode
-        mov cx,ax                       ; clears ringN = 48 slots, STDIN
-        xor ax,ax                       ; the full 64 - no read below) - AX = 0:
-        BLKFIL                          ; the wide clear
+                                        ; 3.76: the clear moved INSIDE the
+                                        ; file branch - it is load-bearing
+                                        ; only there (fix 97's EOF rows of
+                                        ; short files paint from cleared
+                                        ; slots; the STDIN ring's blank
+                                        ; guarantee is RingPaint's totLines
+                                        ; guard now, which the far ring -
+                                        ; handed over UNCLEARED by DOS -
+                                        ; needs anyway)
+                mov di,offset vCache
+                mov ah,byte ptr ringN
+                xor al,al               ; CX = 48*256 (fix 119: the exact
+                mov cx,ax               ; file-mode ring, no read below)
+                xor ax,ax               ; AX = 0: the wide clear
+                BLKFIL
+        .else
+                ; 3.77: this arm runs ONLY when the spill failed - the
+                ; temp file could not be made (full disk, read-only CWD)
+                ; or not reopened, so STDIN stays streamed and the 3.76
+                ; ring carries the scrollback: far (up to 2048 slots) or
+                ; the near fallback (vCache's own paragraph, 64 slots).
+                call RingInit           ; sets ringN/ringMsk/ringSeg
+        .endif
         ; 3.63 FIX (the "hex boot -> Alt+H -> the text view parses from a
         ; random offset" class): vPos AND vTag start ZEROED. 3.20 zeroed
         ; the tags only - and a tag of 0 is a TRUE match for line 0, so
@@ -5707,6 +5918,7 @@ Init proc
         mov cx,VPOSN*8
         xor ax,ax
         BLKFIL
+
 
         ; 3.73: typematic rate reprogramming removed entirely.
         ; Keyboard is left at the user's rate. Only the ^C flag
@@ -5866,6 +6078,15 @@ Init proc
         call StatLoad                   ; "Loading <name>..." right away
 
         .if (isFile)
+        .if (spillDel)
+                ; 3.77: the STDIN spill already opened the temp (hFile) and
+                ; left its name in fName - skip the LFN probe/open entirely
+                ; and land on the shared seek-to-EOF block with the handle
+                ; in AX (the code below does "mov bx,ax"; AX is garbage on
+                ; this path until reloaded here).
+                mov ax,hFile
+                jmp @@opened
+        .endif
                 ; 3.00: LFN PROBE (AX=71A0h) on the file's own drive.
                 ; The volume serves the 71xx API when the call succeeds
                 ; and BX bit 14 ("supports DOS long filename functions")
@@ -5922,7 +6143,9 @@ Init proc
                 int 21h
                 mov ax,4C01h
                 int 21h
-@@opened:       mov hFile,ax
+@@opened:        .if (!spillDel)         ; 3.77: the spill path jumps here
+                mov hFile,ax           ; with hFile ALREADY set - the
+        .endif                          ; open block's AX is garbage then
                 ; size the file with one seek-to-EOF and rewind to BOF
                 ; (the fresh-open state has bBase=0 and a zero DOS
                 ; pointer: the invariant holds, FillBuf reads from 0).
@@ -6456,25 +6679,214 @@ LoadFirst proc
 LoadFirst endp
 
 ;------------------------------------------------------------------------------
+; RingInit - 3.76: size the STDIN scrollback ring. 3.75's ring was the
+; near vCache's RSLOTS (64) slots - ~3 pages of Up from the bottom at
+; 80x25, the "can only scroll back 3 pages" report. The 64 KiB segment
+; cannot grow it (3.17: 96 slots already collided with the 50-row
+; buffers), but a COM owns EVERY paragraph DOS mapped it: the MCB chain
+; runs from the PSP to the segment at PSP:[2], so the memory past the
+; first 64 KiB is ours and nothing else can claim it (no TSR, no DOS
+; allocation - it sits INSIDE our own block; the stack rides SS:SP at
+; the top of the FIRST 64 KiB and never reaches past it). The ring
+; grows there: ringSeg = DS+1000h, ringN = the largest power of two of
+; 256-byte slots that fits (floor(PSP:[2]-DS-1000h paragraphs / 16),
+; cap 2048 - the slot address is the 16-bit ADD ringSeg + slot*16, and
+; an ADD WRAPS: the top slot must satisfy DS+1000h+(ringN-1)*16 <=
+; 0FFFFh, which for 2048 slots means DS <= 700Fh - guarded below, the
+; fix-245 lesson about lost carries (2048 slots = 512 KiB = 89 pages
+; at 80x25, 42 at 50 rows). A block that ends inside
+; the first 64 KiB (LOADFIX-style low memory) falls back to the NEAR
+; ring addressed as its own paragraph: ringSeg = DS + ((vCache+15)/16)
+; (runtime shifts - 3.76b: the assembly-time pad over these $-derived
+; equates hit ASMC's A2026 "constant expected"), so slot s lives at
+; DS:(ringSeg-DS)*16 + s*256 - the first paragraph AT or after vCache.
+; If vCache is not 16-aligned the ring's head shifts up to 15 bytes
+; past it and the 64-slot tail reaches up to 15 bytes into vPos -
+; file-mode state a STDIN session never reads (and Init's vPos clear
+; runs after RingInit anyway). NOTHING is cleared:
+; DOS hands far memory over with whatever it held, so RingPaint
+; blank-guards rows at/past totLines and FillStdin grows totLines per
+; line read - a slot is only ever read after the line that owns it was
+; parsed into it, which is exactly the guarantee the cleared near ring
+; gave (fix 97). The near fallback rides the same guard, so its clear
+; is gone too (16 KiB less startup work). Clobbers AX BX; DS must be
+; the PSP segment (it always is: .model tiny never re-bases DS).
+;------------------------------------------------------------------------------
+RingInit proc
+        mov ringN,RSLOTS                ; the near fallback's size
+        mov ax,RSLOTS-1
+        mov ringMsk,ax
+        mov ax,ds
+        cmp ax,7010h                    ; 3.76: the 16-bit slot add must
+        jae @@near                      ; not fold: a 2048-slot ring tops
+                                        ; at DS+1000h+7FF0h, so DS past
+                                        ; 700Fh (448 KiB of DOS/TSRs below
+                                        ; the image - exotic) takes the
+                                        ; near ring; smaller rings would
+                                        ; still fit there, but the honest
+                                        ; 64-line fallback is simpler
+        mov ax,ds:[2]                   ; PSP:[2]: first segment PAST the
+                                        ; block DOS gave this COM
+        mov bx,ds
+        sub ax,bx                       ; AX = the paragraphs we own
+        sub ax,1000h                    ; minus the first 64 KiB
+        jbe @@near                      ; nothing past it: near fallback
+        shr ax,1                        ; paragraphs -> slots (/16: one slot
+        shr ax,1                        ; is 256 bytes = 16 paragraphs)
+        shr ax,1
+        shr ax,1
+        mov bx,2048                     ; largest power-of-two fit, cap
+@@f:    cmp ax,bx                       ; 2048 (see the DS guard above)
+        jae @@fgot
+        shr bx,1
+        cmp bx,RSLOTS                   ; under 2x the near ring: not
+        ja @@f                          ; worth the far block
+@@near: mov bx,offset vCache            ; 3.76b FIX (the build's A2026):
+        add bx,15                       ; the near fallback's paragraph
+        if USE386                       ; index is computed at RUNTIME -
+        shr bx,4                        ; the assembly-time forms (`=` +
+        else                            ; AND / division over the $-
+        shr bx,1                        ; derived BSS equates) ask ASMC
+        shr bx,1                        ; for an absolute constant, and
+        shr bx,1                        ; BSS values are offset-typed
+        shr bx,1                        ; (fix 272's "no $ in IF" rule;
+        endif                           ; ZPN stays legal because its
+        mov ax,ds                       ; two offsets cancel). Round UP
+        add bx,ax                       ; to the paragraph: slot 0 is the
+        mov ringSeg,bx                  ; first one at or after vCache -
+        ret                             ; ringSeg:0 = DS:that paragraph
+@@fgot: mov ringN,bx
+        dec bx
+        mov ringMsk,bx
+        mov ax,ds
+        add ax,1000h
+        mov ringSeg,ax                  ; the ring starts at the first
+        ret                             ; paragraph past the 64 KiB line
+RingInit endp
+
+;------------------------------------------------------------------------------
+; RingRd - 3.76: copy ring slot AX into lBuf (256 bytes) so the painters
+; keep their DS:SI contract (WrCntRow reads the length byte at slot+255
+; and the chars at slot+hPos from DS; its stores go to ES=video, so the
+; ring can NOT ride DS during a paint). One slot copy per painted row:
+; 128 word moves, ~0.2 ms on an 8086 - nothing next to the row paint.
+; The slot's far address is ringSeg + slot*16 with offset 0: slot*256
+; bytes is always paragraph aligned, so the segment side is a plain
+; 16-bit ADD (it wraps across 64 KiB boundaries by itself - slots
+; 256..2047 live in the paragraphs above). DS/ES/BX/DX/SI/BP preserved;
+; AX CX DI clobbered.
+;------------------------------------------------------------------------------
+RingRd  proc
+        push ds
+        push es
+        push si
+        mov si,ds                       ; SI = the data segment (dest side)
+        if USE386
+        shl ax,4                        ; AX = slot*16 (paragraph units)
+        else
+        shl ax,1
+        shl ax,1
+        shl ax,1
+        shl ax,1
+        endif
+        add ax,ringSeg                  ; DS is still data: the var reads
+        mov ds,ax                       ; DS = the slot's segment (source)
+        mov es,si                       ; ES = data (dest lBuf)
+        xor si,si                       ; offset 0 - paragraph aligned
+        mov di,offset lBuf
+        mov cx,128                      ; 256 bytes
+        rep movsw
+        pop si
+        pop es
+        pop ds
+        ret
+RingRd  endp
+
+;------------------------------------------------------------------------------
+; RingWr - 3.76: copy lBuf (256 bytes) into ring slot AX. RdLine's
+; store target (wDest) is a DS offset - parsing "straight into the
+; slot" (fixes 50/85) rode the near vCache and cannot follow the ring
+; out of the segment - so the parse lands in lBuf and one REP MOVSW
+; ships the finished slot image (chars, NUL and the length byte at
+; +255) into the ring. Called once per line read (FillStdin boot,
+; ScrDn's frontier read): the copy rides the parse, not the paint.
+; Same addressing as RingRd. DS/ES/CX/SI/DI/BX/DX/BP preserved; AX
+; clobbered (the slot number in, garbage out).
+;------------------------------------------------------------------------------
+RingWr  proc
+        push ds
+        push es
+        push cx
+        push si
+        push di
+        mov si,offset lBuf              ; DS:SI = the parsed line
+        if USE386
+        shl ax,4                        ; AX = slot*16 (paragraph units)
+        else
+        shl ax,1
+        shl ax,1
+        shl ax,1
+        shl ax,1
+        endif
+        add ax,ringSeg
+        mov es,ax                       ; ES = the slot's segment (dest)
+        xor di,di                       ; offset 0 - paragraph aligned
+        mov cx,128                      ; 256 bytes
+        rep movsw
+        pop di
+        pop si
+        pop cx
+        pop es
+        pop ds
+        ret
+RingWr  endp
+
+;------------------------------------------------------------------------------
 ; FillStdin - prime the STDIN ring with the first view: read up to
-; LINES_VIS lines from the pipe, each one parsed STRAIGHT into its ring
-; slot (fixes 50/85: line j lives in slot j mod RSLOTS, no copy pass).
+; LINES_VIS lines from the pipe. 3.76: the parse lands in lBuf (RdLine's
+; near store target - fixes 50/85's straight-into-slot parse rode the
+; near vCache) and RingWr ships each finished line into slot rIdx; one
+; 256-byte copy per line rides the parse. totLines grows per line read
+; NOW (it used to stay 0 until the first ScrDn): ScrDn's @@have gate
+; reads it, RingPaint's blank guard reads it, and the status bar shows
+; the real count from the first paint instead of the curLine+linesVis
+; estimate. The boot read proving EOF (a pipe shorter than the view -
+; the (n+1)th RdLine hit EOF and broke the loop with AL=0) sets
+; eofSeen: totLines is FINAL, so the status shows the honest
+; "Line 1/N 100%" right away instead of the estimate until the first
+; key (ScrDn only learns EOF on its own first read).
 ;------------------------------------------------------------------------------
 FillStdin proc
         mov cx,linesVis
         .repeat
-                mov ax,rIdx
-                SLOTPTR di,offset vCache,al      ; parse into slot rIdx
-                mov wDest,di
-                call RdLine
-                mov wDest,offset lBuf
+                mov wDest,offset lBuf   ; the store before the call holds
+                call RdLine             ; for the whole proc (3.75's note)
                 .break .if (!al)
-                inc rIdx
-                and rIdx,RSLOTS-1       ; 3.64: CachePos's branchless wrap
-                                        ; (RSLOTS is a power of two) - the
-                                        ; cmp/jae/mov triple is gone
+                inc rIdx                ; 3.76c FIX (the blank-screen bug):
+                mov ax,rIdx             ; the slot MUST equal the LINE
+                call RingWr             ; number (RingPaint reads line j from
+                                        ; slot j mod ringN) - the previous
+                                        ; order wrote line 1 into slot 0 and
+                                        ; every view shifted up one line,
+                                        ; with the bottom row on an unwritten
+                mov ax,ringMsk          ; slot; slot 0 now stays unused until
+                and rIdx,ax             ; the ring wraps around (line 64)
+                INC32 totLines          ; 3.76: line j read -> totLines = j+1
         .untilcxz
+        SET32 curLine,1,0               ; 3.76c FIX (curLine=0): the boot clear
+                                        ; left curLine 0, so the first paint
+                                        ; read slots 0..N - and slot 0 is
+                                        ; NEVER written now - the top row
+                                        ; rendered blank and every row showed
+                                        ; the line one above its number (the
+                                        ; status printed "Line 1" from its own
+                                        ; +1 while the paint started at slot 0).
+                                        ; The view top is line 1 = slot 1.
+        or al,al                        ; the break's AL rides here: 1 = the
+        jz @@fse                        ; view filled, 0 = EOF proved short
         ret
+@@fse:  mov eofSeen,1                   ; totLines is final (3.18's rule):
+        ret                             ; the gauge/status go exact at once
 FillStdin endp
 
 ;------------------------------------------------------------------------------
@@ -6482,10 +6894,17 @@ FillStdin endp
 ; 56, split out of DrwCnt; fix 85: ONE buffer now): row i shows line
 ; curLine+i, which lives in slot (curLine+i) mod ringN (line j is slot
 ; j mod ringN by construction); the walk starts at slot curLine mod
-; ringN and wraps once. ringN is the compile-time LINES_VIS (48) in file
-; mode (the view-cache slots, the captured first view and Home included
-; - the 3.17 FIX's constant) and RSLOTS (64) for STDIN (the scrollback
-; ring) - DrwCnt picks this painter for both.
+; ringN and wraps once. 3.76: TWO walkers behind one MOD32. The STDIN
+; ring (ringSeg != 0, RingInit) stages every row through RingRd - its
+; slots live at ringSeg + slot*16, out of DS's reach - and blank-guards
+; rows at/past totLines: the far block arrives UNCLEARED, so "never
+; parsed" must not paint junk (it paints the same A_CONT spaces the
+; cleared near slot's zero length byte produced - fix 97's look). The
+; near fallback rides the same guard, so its 16 KiB boot clear is gone.
+; File mode (ringSeg = 0) keeps the 3.17 near walk byte-identical: the
+; view-cache slots at vCache (ringN = LINES_VIS), the captured first
+; view and Home included - the 3.17 FIX's constant. DrwCnt picks this
+; painter for both.
 ;------------------------------------------------------------------------------
 RingPaint proc uses ax bx cx dx si di bp
         mov es,vSeg
@@ -6493,6 +6912,66 @@ RingPaint proc uses ax bx cx dx si di bp
         MOD32 curLine                   ; 2.10 (245): DX = curLine mod ringN
                                         ; - the 32-bit two-DIV remainder,
                                         ; exact for any line number
+        .if (ringSeg)
+                ; 3.76: the STDIN ring. SI = the slot INDEX (RingRd takes
+                ; it in AX); the wrap is a compare against ringN. DX:AX
+                ; counts down the rows that hold data (totLines-curLine,
+                ; clamped at 0 - the invariant curLine < totLines holds
+                ; for every STDIN view: ScrDn grows totLines before it
+                ; moves, FillStdin counts its boot reads, Home/ScrUp
+                ; stop at the ring base).
+                mov si,dx               ; SI = the slot cursor (index)
+                GET32 totLines,ax,dx    ; DX:AX = totLines - curLine
+                sub ax,word ptr curLine
+                sbb dx,word ptr curLine+2
+                jnc @F
+                xor ax,ax               ; nothing proven: the whole view
+                xor dx,dx               ; blanks (an empty pipe's first
+        @@:                             ; paint lands here)
+                mov di,rowLen           ; 3.23: row 1, column 1
+                add di,2                ; WrCntRow never touches it
+                mov cx,linesVis
+                .repeat
+                        mov bp,di
+                        push cx,si
+                        test dx,dx      ; the countdown pair hit zero:
+                        jnz @@rgc       ; every row below totLines is
+                        test ax,ax      ; unwritten ring - blank
+                        jz @@rgb
+        @@rgc:          sub ax,1
+                        sbb dx,0
+                        push ax         ; the countdown parks across the
+                        mov ax,si       ; call (RingRd takes the slot in
+                        call RingRd     ; AX, keeps SI/DX/ES)
+                        pop ax
+                        mov di,bp       ; 3.76c FIX (the empty-view bug):
+                        mov si,offset lBuf ; RingRd CLOBBERS DI (its REP
+                        call WrCntRow   ; MOVSW ends at lBuf+256), and this
+                        jmp @@rga       ; loop called WrCntRow with that
+                                        ; DI - every STDIN row painted at
+                                        ; B800:48AC, far past the 4 KiB
+                                        ; text page: the content window
+                                        ; stayed as Init's chrome left it
+                                        ; (blank) on BOTH builds while the
+                                        ; title/status/bar showed. DrwUp1/
+                                        ; DrwDn1 already reloaded DI after
+                                        ; their RingRd; the loop does it
+                                        ; here now (BP held the row).
+        @@rgb:          mov ax,A_CONT or ' '
+                        mov cx,visCols
+                        rep stosw       ; fix 97's cleared-slot look
+        @@rga:          mov di,bp
+                        add di,rowLen
+                        pop si
+                        inc si          ; next slot (mod ringN)
+                        cmp si,ringN
+                        jb @F
+                        xor si,si
+                @@:
+                        pop cx
+                .untilcxz
+                ret
+        .endif
         SLOTPTR si,offset vCache,dl     ; SI = vCache + slot*256
         if USE386
         mov ax,ringN                    ; the wrap limit (ringN*SLOTSZ +
@@ -6532,8 +7011,8 @@ RingPaint endp
 
 ;------------------------------------------------------------------------------
 ; Main - key dispatch. Left/Right/Ctrl+Left/Ctrl+Right scroll the
-; horizontal window (fix 47); STDIN scrolls inside the 46-line ring
-; window (fix 85).
+; horizontal window (fix 47); STDIN scrolls inside the ring window
+; (fix 85 - 64 lines near since 3.17, up to 2048 far since 3.76).
 ;------------------------------------------------------------------------------
 Main proc
         .if (!isFile)
@@ -6717,8 +7196,13 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                         mov al,1
                 .else
                         GET32 totLines,ax,dx
-                        CLAMP32 @@hc, RSLOTS
-@@hc:                   CMP32J dx,ax,curLine,@@hm,@@hd
+                        CLAMP32 @@hc, ringN     ; 3.76: ringN is RingInit's
+@@hc:                   CMP32J dx,ax,curLine,@@hm,@@hd  ; runtime size (64
+                                                        ; near, up to 2048
+                                                        ; far - the 3.10
+                                                        ; audit's sub/k form
+                                                        ; takes the memory
+                                                        ; operand as-is)
 @@hm:                   SET32 curLine,ax,dx
                         mov hPos,0
                         mov al,1
@@ -7252,7 +7736,20 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                         .endif
                         xor al,al                                ; 2.02g (fix 232): Ctrl+I/Alt+I must not repaint
         .case 22h                       ; fix 181: G goes to a line - 2.00's
-                .if (al==47h || al==67h)  ; help promised "Ctrl+Home goto
+                .if ((al==47h || al==67h) && isFile)
+                                        ; 3.76 FIX (fix 231's class): the
+                                        ; text path below walks WalkMax from
+                                        ; BOF, and WalkMax reads through
+                                        ; RdLine - on a pipe that CONSUMES
+                                        ; the stream (curPos=0 does not
+                                        ; rewind it), so G desynced the ring
+                                        ; from the frontier and every later
+                                        ; Down showed the wrong text - the
+                                        ; exact corruption 231 fixed for the
+                                        ; bookmarks. STDIN answers AL=0 (no
+                                        ; prompt, no repaint); the oldest
+                                        ; kept line is Home's to reach
+                                        ; help promised "Ctrl+Home goto
                         mov si,offset sAskGoto ; line N" with no handler
                         mov di,offset gtBuf ; behind it; the parser and the
                         mov cx,10             ; prompt existed unused
@@ -7431,17 +7928,31 @@ mwke:   jmp @@poll              ; 3.45: labeled HLT wake path - the CPU
                                 xor wrapOn,1    ; has no effect on a hex
                                 mov cfValid,0
                                 mov vcValid,0   ; dump - 2.02 re-scanned the
-                                CLR32 curLine   ; WHOLE file (CountLines)
-                                mov hPos,0      ; for a toggle that changes
-                                mov cCnt,0      ; nothing on screen. 3.00
-                                CLR32 curPos ; (270): no recount - totLines only grows
-                                call SeekSoft   ; on PROVEN lines, so it is
-                                .if (isFile)    ; dropped and rediscovered
-                                        CLR32 totLines  ; by the reads (the
-                                        mov eofSeen,0   ; STDIN total stays:
-                                .endif          ; a pipe cannot be rewound)
-                                mov al,1
-                        .endif
+                                mov hPos,0      ; WHOLE file (CountLines)
+                                mov cCnt,0      ; for a toggle that changes
+                                CLR32 curPos    ; nothing on screen. 3.00
+                                call SeekSoft   ; (270): no recount - totLines
+                                .if (isFile)    ; only grows on PROVEN lines,
+                                        CLR32 totLines  ; so it is dropped and
+                                        mov eofSeen,0   ; rediscovered by the
+                                        CLR32 curLine   ; reads (curLine=0 is
+                                .else           ; exact there). 3.76 FIX: STDIN
+                                        GET32 totLines,ax,dx    ; can NOT go to
+                                        CLAMP32 @@wcl,ringN     ; line 0 - the ring
+@@wcl:                          SET32 curLine,ax,dx     ; holds only the LAST
+                                .endif          ; ringN lines, so curLine=0
+                                mov al,1        ; painted overwritten-slot
+                        .endif                  ; garbage with wrong numbers
+                                                ; (the 231 desync class) until
+                                                ; the frontier: land on the
+                                                ; OLDEST KEPT line instead
+                                                ; (Home's idiom). eofSeen stays -
+                                                ; totLines is untouched-final;
+                                                ; rows parsed after the toggle
+                                                ; count as VISUAL rows (wrap
+                                                ; caps each stored row at the
+                                                ; width) - the honest counting
+                                                ; a pipe allows
                 .else
                         xor al,al       ; 2.02g (fix 232): Ctrl+W/Alt+W
                 .endif
@@ -7730,16 +8241,18 @@ ScrUp proc
         ret                            ; the pair test replaces the
 @@goon:                                ; 16-bit .if (curLine==0))
         .if (!isFile)
-                ; STDIN (fix 85): the 46-slot ring holds the last 46
-                ; lines - Up/PgUp/wheel-up work inside that window with
-                ; ZERO I/O (the lines are already in memory); a pipe
-                ; cannot rewind any further, that is the honest limit
+                ; STDIN (fix 85): the ring holds the last ringN lines
+                ; (64 near since 3.17, up to 2048 far since 3.76 - the
+                ; "46" was the 2.x ring) - Up/PgUp/wheel-up work inside
+                ; that window with ZERO I/O (the lines are already in
+                ; memory); a pipe cannot rewind any further, that is the
+                ; honest limit
                 GET32 totLines,ax,dx
                 test dx,dx               ; 2.10 (243): the pair compare -
                 jnz @@sgc              ; totLines > 65535 means the ring
-                cmp ax,RSLOTS          ; base is below curLine for sure
-                jbe @@sgo              ; fewer than 46 lines: all held
-@@sgc:          sub ax,RSLOTS          ; oldest line still in the ring
+                cmp ax,ringN           ; base is below curLine for sure
+                jbe @@sgo              ; fewer than ringN lines: all held
+@@sgc:          sub ax,ringN           ; oldest line still in the ring
                 sbb dx,0
                 cmp dx,word ptr curLine+2
                 jb @@sgo               ; above it: the move is safe
@@ -8266,11 +8779,12 @@ ScrDn proc
                 ja @@read                       ; first): advance without touching
                 cmp ax,word ptr totLines        ; the pipe (the 32-bit compare,
                 jb @@have                       ; fix 23's unsigned rule)
-@@read:         mov ax,rIdx
-                SLOTPTR di,offset vCache,al      ; parse straight into the
-                mov wDest,di            ; slot rIdx (fix 85: no copy pass)
-                call RdLine             ; EOF decides (the estimate of 1.05
-                mov wDest,offset lBuf   ; froze the pipe after line one)
+@@read:         mov wDest,offset lBuf   ; 3.76: parse into lBuf, RingWr ships
+                call RdLine             ; the slot image - fixes 50/85's
+                                        ; straight-into-slot parse rode the
+                                        ; near vCache; EOF decides (the
+                                        ; estimate of 1.05 froze the pipe
+                                        ; after line one)
                 test al,al
                 jz @@seofp              ; 3.18: EOF PROVES the total final -
                                         ; the file branch sets eofSeen at
@@ -8279,12 +8793,15 @@ ScrDn proc
                                         ; instead of 100% at the bottom (the
                                         ; original bug-5 report) and the
                                         ; gauge's eofSeen gate never opened
-                inc rIdx                ; line j is slot j mod RSLOTS:
-                and rIdx,RSLOTS-1       ; rIdx walks the same discipline
-                                        ; (3.64: the branchless CachePos
-                                        ; wrap; the comment's mod 46 was
-                                        ; the 2.x ring size, RSLOTS is 64
-                                        ; since 3.17)
+                inc rIdx                ; 3.76c: line j lands in slot j (the
+                mov ax,rIdx             ; same slot=LINE fix as FillStdin -
+                call RingWr             ; the paint reads line j from slot j)
+                mov ax,ringMsk          ; rIdx walks the same discipline
+                and rIdx,ax             ; (3.64: the branchless CachePos
+                                        ; wrap - ringN stays a power of two,
+                                        ; the mask rides RingInit since
+                                        ; 3.76; the comment's mod 46 was
+                                        ; the 2.x ring, 64 since 3.17)
                 INC32 curLine           ; 2.10 (243): the "65.535 top lines"
                                         ; jz guard is dead - the ring and EOF
                                         ; bound every advance
@@ -8485,12 +9002,16 @@ DrwUp1 proc
                 call SeekSoft                   ; resync: soft, no refill (fix 48)
         .else
                 ; STDIN (fix 85): the new top line is already in the
-                ; ring - paint its slot, zero reads, zero parses
-                mov bx,RSLOTS
+                ; ring - zero reads, zero parses. 3.76: the slot stages
+                ; through RingRd into lBuf (the ring lives at ringSeg,
+                ; near fallback or far)
+                mov bx,ringN
                 MOD32 curLine                   ; 2.10 (245): DX = curLine mod
-                                                ; RSLOTS (3.64: the comment's
+                                                ; ringN (3.64: the comment's
                                                 ; "mod 46" was the 2.x ring)
-                SLOTPTR si,offset vCache,dl
+                mov ax,dx
+                call RingRd                     ; slot -> lBuf (SI/DX/ES kept)
+                mov si,offset lBuf
         .endif
         mov di,rowLen                   ; 3.23: draw the line on row 1
         add di,2                        ; (ES=video was kept by RdLine/Seek, 38)
@@ -8798,23 +9319,27 @@ DrwDn1 proc
                 ; fall through: SI = the new bottom line's slot
         .else
                 ; STDIN ring (fix 85): the new bottom row is line
-                ; curLine+22, already in slot (curLine+22) mod RSLOTS -
-                ; whether ScrDn just read it at the frontier or an Up
-                ; visited it before, nothing is re-read from the pipe.
-                ; 2.10 (fix 245): the 16-bit ADD here wrapped above line
-                ; 65.513 and put the bottom row in the WRONG ring slot
-                ; on pipes that long - the pair add + MODPAIR32 is exact
+                ; curLine+linesVis-1, already in slot
+                ; (curLine+linesVis-1) mod ringN - whether ScrDn just
+                ; read it at the frontier or an Up visited it before,
+                ; nothing is re-read from the pipe. 2.10 (fix 245): the
+                ; 16-bit ADD here wrapped above line 65.513 and put the
+                ; bottom row in the WRONG ring slot on pipes that long -
+                ; the pair add + MODPAIR32 is exact. 3.76: the slot
+                ; stages through RingRd into lBuf
                 GET32 curLine,ax,dx
                 add ax,linesVis
                 adc dx,0
                 sub ax,1
                 sbb dx,0                ; DX:AX = curLine + linesVis - 1
-                mov bx,RSLOTS
+                mov bx,ringN
                 MODPAIR32               ; DX = (curLine+linesVis-1) mod
-                                        ; RSLOTS (3.64: the comment's
+                                        ; ringN (3.64: the comment's
                                         ; "+22 mod 46" was the fixed-23
                                         ; view of the 2.x ring)
-                SLOTPTR si,offset vCache,dl      ; slot*256 (AH/DL trick)
+                mov ax,dx
+                call RingRd             ; slot -> lBuf (SI/DX/ES kept)
+                mov si,offset lBuf
         .endif
         ; 3.17/3.23: bottom content row = linesVis * rowLen + 2
         mov ax,linesVis
@@ -11303,6 +11828,22 @@ Done proc
                 mov ah,3Eh
                 int 21h
         .endif
+        ; 3.77: the STDIN spill's temp goes away at exit - the handle is
+        ; closed above (a DOS unlink of an open file fails or leaves the
+        ; data depending on the flavor, so the order matters), the flag
+        ; says the path is OURS, and AH=41h removes it. The name lives in
+        ; sTmpNam, NOT fName - FullPath may have rewritten fName to the
+        ; fully qualified path, which AH=41h would still resolve, but the
+        ; original name is the honest one (a CWD change mid-session - the
+        ; F10 shell escape is gone, but a DOS-box drag/drop can - would
+        ; make the qualified path stale while the relative name keeps
+        ; pointing at the file we made, and a FAILED unlink of a foreign
+        ; path is worse than a leftover temp).
+        .if (spillDel)
+                mov dx,offset sTmpNam
+                mov ah,41h
+                int 21h
+        .endif
         ; 3.55: mouse back ON before exit. Init did AX=1 (show) when the
         ; driver was present; the paint paths hide/show around VRAM writes
         ; but a final AX=2 hide left the software cursor suppressed. Some
@@ -12642,7 +13183,25 @@ bLen            dw 0
 bIdx            dw 0
 hPos            dw 0                    ; horizontal window start (fix 47)
 rIdx            dw 0                    ; next STDIN ring slot (fixes 50/85)
-ringN           dw 0                    ; ring slots: 23 file / 46 STDIN (85)
+ringN           dw 0                    ; ring slots: LINES_VIS file (3.17) /
+                                        ; RingInit's STDIN size - 64 (the
+                                        ; near fallback) up to 2048 (the far
+                                        ; ring, 3.76); "23/46" were the 2.x
+                                        ; ring the comments kept mentioning
+ringSeg         dw 0                    ; 3.76: the ring's segment (RingInit,
+                                        ; STDIN only): DS+((vCache+15)/16)
+                                        ; (the near fallback, rounded at
+                                        ; runtime - 3.76b) or DS+1000h (the
+                                        ; far ring past the first 64 KiB).
+                                        ; 0 in file mode: RingPaint branches
+                                        ; on it, file mode keeps the SLOTPTR
+                                        ; walk; a slot lives at ringSeg +
+                                        ; slot*16, offset 0 (slot*256 bytes
+                                        ; is always paragraph aligned)
+ringMsk         dw 0                    ; 3.76: rIdx's wrap mask (ringN-1;
+                                        ; both ring sizes are powers of two,
+                                        ; the 3.64 branchless wrap survives
+                                        ; with a variable mask)
 popRow          dw 0
 popCol          dw 0
 popLines        dw 0
@@ -12740,6 +13299,20 @@ wDest           dw offset lBuf ; RdLine store target (63): pointer,
                                 ; block (fix 63). 3.14: the words come
                                 ; first, so wDest/vSeg stay even-aligned
                                 ; whatever the byte count of the block above
+hSpill          dw 0    ; 3.77: the spilled STDIN temp's write handle
+                        ; while StdinSpill copies the pipe (closed as
+                        ; soon as the copy ends; hFile then holds the
+                        ; READ handle of the same path). 0 outside the
+                        ; spill - Done's unlink gate reads it as a flag.
+spillDel        db 0    ; 3.77: 1 = hFile names OUR OWN temp file and
+                        ; must be DELETED at exit (StdinSpill created
+                        ; it). 0 = a user file, keep it. Deliberately
+                        ; outside zStart..zEnd: Init's REP STOSB clear
+                        ; runs BEFORE StdinSpill in the same boot, but a
+                        ; later spill flag would be wiped by any state
+                        ; re-zero - the flag lives with hFile's own
+                        ; lifetime instead, and ParseCmd's STDIN exit
+                        ; leaves it 0 (the BSS image is zero at load).
 vSeg            dw 0B800h       ; Init sets B000h for mono (mode 7)
 svShape         dw 0
 svCurs          dw 0
@@ -12773,6 +13346,21 @@ hWinMax         dw 177                  ; 3.23: LBUFCAP-visCols - the last
                                         ; fix 66 stay valid)
 linesVis        dw 23                   ; runtime content rows (1..LINES_VIS); set in Init
 sSTDIN          db "STDIN",0
+sTmpNam         db "4VIEW000.TMP",0    ; 3.77: the spill file's name
+                                        ; template - the "000" is stamped
+                                        ; with the INT 21h AH=2Ch hundredths
+                                        ; each attempt (3 digits), so
+                                        ; concurrent pipes rarely collide
+                                        ; and a retry rolls to a new name;
+                                        ; AH=3Ch (create/truncate) makes
+                                        ; the collision harmless anyway -
+                                        ; worst case two 4VIEWs share one
+                                        ; spilled pipe. Plain 8.3, created
+                                        ; in the CWD: no env scan, no
+                                        ; AH=5Ah (not every DOS clone and
+                                        ; not our test emulator serve it),
+                                        ; and the file is unlinked at exit
+                                        ; either way
 sRoot           db "A:\",0              ; 3.00: the 71A0h probe root -
                                         ; Init rewrites the drive letter
 if USE386
@@ -12887,7 +13475,7 @@ infoTab         dw offset infoBuf, offset infoBuf+80, offset infoBuf+160, offset
 ; every other buffer is written before it is read, and the stack
 ; lives ~7.6 KB above BMEMTOP at the top of the segment (24 KB until
 ; fix 118 doubled BUFSZ).
-FILEEND         db "<4VIEW375>",0       ; last initialized bytes: the
+FILEEND         db "<4VIEW376>",0       ; last initialized bytes: the
                                         ; image stamp (fix 97; 3.02b End)
 PADPOS  label byte                      ; 3.00 (272): an even BSSPAD -
 PADN = (offset PADPOS - offset ORGSTART) AND 1  ; fName and every slot
@@ -12913,9 +13501,25 @@ svScr           equ cache+CACHE_SZ*4           ; MAXCELLS*2 = 12672 bytes (3.23:
 popSave         equ svScr+SCRBYTES             ; HLP_H*WWIN*2 (33)
 vCache          equ popSave+HLP_H*WWIN*2       ; RSLOTS*SLOTSZ (63/85):
                                         ; slots 0..22 are the file view
-                                        ; cache, all 46 form the STDIN
-                                        ; scrollback ring - one buffer,
-                                        ; zeroed by Init (fix 97)
+                                        ; cache, the near fallback uses all
+                                        ; 64 as the STDIN scrollback ring -
+                                        ; one buffer, zeroed by Init in file
+                                        ; mode (fix 97); 3.76: STDIN does
+                                        ; NOT clear it (the far ring cannot
+                                        ; be cleared cheaply, so RingPaint's
+                                        ; blank guard replaced the clear for
+                                        ; BOTH ring flavors - a slot is only
+                                        ; read after the line that owns it
+                                        ; was parsed into it). 3.76b: the
+                                        ; definition stays THIS expression -
+                                        ; an assembly-time paragraph pad
+                                        ; (`=` + AND over these $-derived
+                                        ; equates) hit ASMC's A2026 "constant
+                                        ; expected" (the fix-272 rule: BSS
+                                        ; values are offset-typed, and AND
+                                        ; and division demand absolutes), so
+                                        ; RingInit rounds the near fallback's
+                                        ; paragraph index at RUNTIME instead
 vPos            equ vCache+RSLOTS*SLOTSZ       ; VPOSN*4 (64)
 vTag            equ vPos+VPOSN*4               ; 3.20: VPOSN*4 - the exact
                                                 ; 32-bit line number each
