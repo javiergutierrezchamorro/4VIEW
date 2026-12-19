@@ -1,6 +1,21 @@
 ;------------------------------------------------------------------------------
 ; 4VIEW 3.76 - Turbo Vision style text viewer for DOS (ASMC)
 ;
+; 3.78 TWO-PHASE SPILL + COPY SPEEDUP (the report: "va un poco lenta",
+;   and the copy ran over a black screen): StdinSpillStart names+creates
+;   4VIEWnnn.TMP at boot (one AH=3Ch) and StdinSpillCopy - called from
+;   Init's file block AFTER the chrome painted - drains the pipe into
+;   it, so the user sees the blue window + blinking "Loading STDIN..."
+;   while the copy runs. The transfer packs BUFSZ with repeated reads
+;   before ONE write (real DOS pipes chunk at ~512 bytes: the old loop
+;   paid a write per chunk). smartpp P4/P8 applied: RingInit's /16 is
+;   shr ax,4 in USE386 (the 8086 build keeps its four shifts), and
+;   FillStdin's or al,al is test al,al. 3.78 FIX (deferred-copy ES
+;   trap): Copy's fName copy stored through ES:DI while the chrome
+;   painters had left ES=vSeg - the name landed in video RAM and the
+;   title showed BSS junk. @@rok re-earns ES=DS first.
+;   The 386-side merges of the
+;   report (shr bx,4 / shl ax,4) were already in place from 3.58/3.76b.
 ; 3.77 STDIN SPILL TO TEMP FILE - the ring's scrollback limit, removed:
 ;   - FIXED (the report: "TYPE 4VIEW.ASM | 4VIEW.COM reaches the end
 ;     (13000 lines) but scrolling up stops at ~11000"): a pipe cannot
@@ -4781,8 +4796,8 @@ ORGSTART        label byte              ; 3.00 (267/272): offset 100h,
                                         ; EVEN - the pad counts below
                                         ; diff their offsets against it
 
-VERMAJ      equ 3                       ; product version 3.77
-VMIN        equ 77                      ; 3.77 STDIN spill to temp file: the pipe is copied once to 4VIEWnnn.TMP and viewed as a file - unlimited scrollback (End/Home/Goto) on any stream size; the 3.76 ring stays as the failure fallback. Previous: 3.76c fixes (slot off-by-one, curLine=1, RingPaint's RingRd-clobbered DI).
+VERMAJ      equ 3                       ; product version 3.78
+VMIN        equ 78                      ; 3.78 two-phase spill (blue window first: create the temp at boot, copy the pipe AFTER the chrome paints) + a fill-flush accumulator (pack BUFSZ before each write: short pipe chunks cost one write instead of one per chunk) + smartpp's P4/P8 (shr ax,4 in USE386, or al,al -> test al,al). Previous: 3.77 spill to temp file. Previous: 3.76c fixes (slot off-by-one, curLine=1, RingPaint's RingRd-clobbered DI).
                                         ; (the 3.12
                                         ; 8000-line scan cap replaced by a
                                         ; progress watchdog + ESC poll, the
@@ -5726,27 +5741,21 @@ ParseCmd proc
 ParseCmd endp
 
 ;------------------------------------------------------------------------------
-; StdinSpill - 3.77: the STDIN scrollback limit removed the honest way.
-; A pipe cannot be seeked: ScrUp beyond the ring's slots has nothing to
-; show, so a "TYPE big | 4VIEW" walk stopped rising once the ring's
-; window scrolled off (the ~11000-line wall of the 2048-slot far ring,
-; earlier with TSRs eating memory). Instead of growing RAM rings, the
-; pipe is COPIED ONCE to a temp file and the viewer becomes a plain
-; file viewer of it: End/Home/Goto/search work on the whole stream,
-; any size. AH=3Ch creates 4VIEWnnn.TMP in the CWD (the name carries
-; AH=2Ch's hundredths so concurrent 4VIEWs rarely share it), the copy
-; rides bBuf in BUFSZ blocks (read AH=3Fh handle 0, write AH=40h), the
-; handle closes, the path is REOPENED read-only into hFile - and the
-; boot continues exactly as the file path: isFile=1, ringN=LINES_VIS,
-; vCache clear, LoadFirst capture. spillDel=1 marks the file as OURS;
-; Done unlinks it at exit (AH=41h) after the read handle closes.
-; ANY failure (create, write, reopen) leaves the ring fallback armed:
-; isFile stays 0, RingInit runs as in 3.76, and the session works the
-; old way - a disk-full or read-only CWD must never cost the view.
-; Clobbers AX BX CX DX SI DI flags; ES untouched (Init wants DS=ES).
+; StdinSpillStart - 3.78, phase 1 of the two-phase spill: NAME AND CREATE
+; the temp file ONLY. The 3.77 design copied the pipe at the top of Init -
+; a black screen for the whole copy (the report: it "va un poco lenta",
+; and nothing shows). Now the create is the only DOS work before the
+; chrome paints: one AH=3Ch, sub-millisecond, and the boot looks alive.
+; The name is stamped with AH=2Ch's hundredths (two concurrent pipes
+; rarely collide; a collision truncates - two 4VIEWs share one spill).
+; On success hSpill holds the write handle and spillPend=1 tells the ring
+; pick to arm the FILE geometry (ringN=LINES_VIS, the vCache clear) and
+; Init's file block to run the COPY after the chrome paints. On failure
+; (full disk, read-only CWD) spillPend stays 0 and the 3.76 ring takes
+; over - never worse.
+; Clobbers AX CX DX flags. ES untouched (Init wants DS=ES).
 ;------------------------------------------------------------------------------
-StdinSpill proc
-        ; --- name the temp: stamp sTmpNam[5..7] = AH=2Ch's hundredths
+StdinSpillStart proc
         mov ah,2Ch                        ; get time - CH:CL=hh:mm, DH:DL=ss:cc
         int 21h
         mov al,dl                         ; DL = hundredths 0..99
@@ -5755,34 +5764,64 @@ StdinSpill proc
         mov byte ptr sTmpNam[7],al        ; ones
         mov byte ptr sTmpNam[6],ah        ; tens
         mov byte ptr sTmpNam[5],"0"       ; hundreds: dl<100, "0" always
-        ; --- create it (AH=3Ch truncates a same-name leftover - the
-        ; previous crash's file must not leak INTO this view)
         xor cx,cx                         ; normal attributes
         mov dx,offset sTmpNam
-        mov ah,3Ch
-        int 21h
-        jc @@fail                         ; full disk / read-only CWD
-        mov hSpill,ax                     ; the write handle
-        mov bx,ax
-@@copy:  ; --- one BUFSZ block: STDIN (handle 0) -> bBuf -> temp
+        mov ah,3Ch                        ; create/truncate: a leftover from
+        int 21h                           ; a crash must not leak INTO the view
+        jc @@nofile                       ; full disk / read-only CWD
+        mov hSpill,ax                     ; the write handle, parked for Copy
+        mov spillPend,1                   ; the boot continues as a file boot
+@@nofile:
+        ret
+StdinSpillStart endp
+
+;------------------------------------------------------------------------------
+; StdinSpillCopy - 3.78, phase 2: the deferred copy, run AFTER the static
+; chrome is painted (blue window + blinking "Loading STDIN...") so the
+; user sees the viewer while the pipe drains, not a black screen. The
+; transfer is an ACCUMULATOR now: the fill loop packs bBuf full with
+; repeated AH=3Fh reads before ONE AH=40h flush. Real DOS pipes (and
+; DOSBox-X's) deliver short chunks - 512 bytes is typical - so the old
+; read-1/write-1 loop paid two DOS calls per chunk; packing first cuts
+; the writes to BUFSZ/chunk. The rest is the 3.77 epilogue: close the
+; temp, reopen read-only, AX = the handle for Init's shared file tail
+; ("mov hFile,ax"), spillDel=1, isFile=1, fName = the temp's name.
+; ANY failure (read error, disk full, reopen) closes/unlinks the partial
+; temp, REARMS the ring (the ring pick took the file arm because
+; spillPend was set) and returns with isFile=0: Init's tail is skipped
+; and the 3.76 streamed behavior takes over.
+; Clobbers AX BX CX DX SI DI flags; ES untouched.
+;------------------------------------------------------------------------------
+StdinSpillCopy proc
+        xor si,si                         ; SI = bytes pending in bBuf
+@@blk:  mov cx,BUFSZ
+        sub cx,si                         ; CX = free space in the buffer
+        jz @@flush                        ; full: write it out
         mov ah,3Fh
         xor bx,bx                         ; STDIN
-        mov cx,BUFSZ
         mov dx,offset bBuf
+        add dx,si                         ; the read lands in the free tail
         int 21h
         jc @@cfail                        ; reader error: drop the spill
         test ax,ax                        ; AX = 0: the pipe ended
+        jz @@flush
+        add si,ax                         ; pack (DOS keeps SI/CX/DX on 3Fh)
+        cmp si,BUFSZ                      ; buffer full?
+        jb @@blk
+@@flush:
+        test si,si                        ; EOF with nothing pending: done
         jz @@done
-        mov cx,ax                         ; write exactly what came
-        xchg bx,hSpill                    ; BX = the temp (save STDIN's 0)
+        xchg bx,hSpill                    ; BX = the temp (STDIN's 0 parked)
+        mov cx,si                         ; write the whole packed block
         mov dx,offset bBuf
         mov ah,40h
         int 21h
-        xchg bx,hSpill                    ; BX = 0 again for the next read
+        xchg bx,hSpill                    ; BX = 0 again for the next fill
         jc @@cfail                        ; disk full mid-copy
-        cmp ax,cx                         ; short write: treat as full
+        cmp ax,si                         ; short write: treat as full
         jne @@cfail
-        jmp @@copy
+        xor si,si                         ; buffer drained; refill from 0
+        jmp @@blk
 @@done:  ; --- close the temp, reopen it as the VIEW's file
         mov bx,hSpill
         mov ah,3Eh
@@ -5791,20 +5830,27 @@ StdinSpill proc
         mov dx,offset sTmpNam
         mov ax,3D00h                      ; read-only, share-compat
         int 21h
-        jc @@fail                         ; vanished: the ring fallback
-        mov hFile,ax                      ; the file viewer's handle
-        mov spillDel,1                    ; Done must unlink it
-        mov byte ptr isFile,1             ; the flip: everything downstream
-        push si                           ; takes the FILE path. fName gets
-        push di                           ; the temp's name too (BSS holds
-        mov si,offset sTmpNam             ; junk until written: the title,
-        mov di,offset fName               ; "Loading..." and About must show
-@@dn:   lodsb                             ; what the view really reads, and
-        stosb                             ; FullPath below resolves it)
-        test al,al
-        jnz @@dn
+        jnc @@rok
+        mov dx,offset sTmpNam             ; vanished/unopenable: unlink (the
+        mov ah,41h                        ; write handle is already closed -
+        int 21h                           ; no double close) and rearm
+        jmp @@rearm
+@@rok:  push ds                          ; 3.78 FIX (the deferred-copy traps):
+        pop es                           ; the 3.77 code ran at the top of
+        mov hFile,ax                     ; Init where ES was still DS. Copy
+        mov spillDel,1                   ; now runs after the chrome, whose
+        mov byte ptr isFile,1            ; painters left ES=vSeg - the fName
+        push si                          ; copy below stores through ES:DI,
+        push di                          ; so re-earn ES=DS first. And the
+        mov si,offset sTmpNam            ; copy loop ends on AL=0 (the NUL
+        mov di,offset fName              ; test), killing the handle AX
+@@dn:   lodsb                           ; carried for the tail's "mov
+        stosb                            ; hFile,ax" - park the handle in
+        test al,al                       ; hFile HERE and reload it after
+        jnz @@dn                         ; the loop, before returning
         pop di
         pop si
+        mov ax,hFile
         ret
 @@cfail: ; --- the copy broke: close the partial temp, remove it
         mov bx,hSpill
@@ -5814,15 +5860,19 @@ StdinSpill proc
         mov dx,offset sTmpNam
         mov ah,41h
         int 21h                           ; best effort - it may be 0 bytes
-@@fail:  ; --- any failure: the ring fallback (3.76 behavior)
-        ret
-StdinSpill endp
+@@rearm: ; --- the spill is gone: the 3.76 ring takes the scrollback
+        mov spillPend,0                   ; honest state for the run
+        call RingInit                     ; the ring pick took the FILE arm
+        ret                               ; (spillPend was 1) - rearm it here
+StdinSpillCopy endp
 
 ;------------------------------------------------------------------------------
 ; Init - zero state, save screen+cursor, set video, paint the static
 ; chrome FIRST (fix 30), then open the file, resolve its full path,
 ; count the lines ("Loading <full path>..." on the status bar) and
-; start the mouse.
+; start the mouse. 3.78: a STDIN boot creates its temp here (phase 1,
+; before the chrome) and DRAINS THE PIPE in the file block below
+; (phase 2, after the chrome) - the window is up while the copy runs.
 ;------------------------------------------------------------------------------
 Init proc
         ; zero the whole state block in one pass (fix 18)
@@ -5832,23 +5882,22 @@ Init proc
         mov cx,offset zEnd - offset zStart
         xor ax,ax
         rep stosb
-        ; 3.77: THE STDIN SPILL runs right after the state clear and
-        ; BEFORE the ring-pick .if (isFile) below: a piped/redirected
-        ; STDIN is copied whole to a temp file (see StdinSpill) and the
-        ; session becomes a plain FILE session - unlimited End/Home/
-        ; Goto/search over the entire stream, where the 3.76 ring capped
-        ; the upward walk at its slots (~2048 lines far / 64 near - the
-        ; "cannot scroll past ~11000" wall). The call must run AFTER the
-        ; REP STOSB clear (it stores the temp's read handle in hFile,
-        ; INSIDE the cleared zStart..zEnd block - spillDel/hSpill live
-        ; past zEnd, but the handle does not) and BEFORE the ring pick
-        ; (a successful spill flips isFile to 1, so the block below takes
-        ; the FILE arm: ringN=LINES_VIS + the vCache clear; a failed one
-        ; leaves isFile 0 and the ring arm runs the honest 3.76 fallback
-        ; - never worse. NOTE: isFile itself sits past zEnd, so both the
-        ; clear and the flip are safe).
+        ; 3.78: PHASE 1 of the STDIN spill - NAME AND CREATE the temp
+        ; file only (see StdinSpillStart): one AH=3Ch, sub-millisecond,
+        ; so the boot paints right away. The COPY is deferred to phase 2
+        ; (StdinSpillCopy, in Init's file block): the 3.77 design copied
+        ; at the top of Init and the user stared at a black screen for
+        ; the whole pipe ("va un poco lenta") - now the chrome, the blue
+        ; window and the blinking "Loading STDIN..." are up while the
+        ; pipe drains. spillPend=1 steers the ring pick below into the
+        ; FILE arm (ringN=LINES_VIS + the vCache clear) so a successful
+        ; copy lands on a file-shaped state; a failed create leaves 0
+        ; and the 3.76 ring arms as before - never worse. The call sits
+        ; AFTER the REP STOSB clear (Start's writes - hSpill/spillPend -
+        ; live past zEnd anyway) and BEFORE the ring pick, which reads
+        ; spillPend to pick the geometry.
         .if (!isFile)
-                call StdinSpill
+                call StdinSpillStart
         .endif
         ; vCache is the one bulk buffer whose zeros are load-bearing
         ; (fix 97): the EOF rows of short files, STDIN slots below the
@@ -5859,7 +5908,9 @@ Init proc
         ; the merged view buffer (fix 85): file mode paints slots 0..22
         ; (the mod-48 view cache), STDIN turns the ring into its
         ; scrollback - near (all 64 vCache slots) or far (3.76)
-        .if (isFile)
+        .if (isFile || spillPend)         ; 3.78: a pending spill boots as
+                                          ; a file too - Copy finishes the
+                                          ; flip after the chrome paints
                 mov ringN,LINES_VIS     ; 3.17 FIX: the file-mode ring is the
                                         ; compile-time slot count, NOT the
                                         ; runtime view height: every slot
@@ -5891,11 +5942,13 @@ Init proc
                 xor ax,ax               ; AX = 0: the wide clear
                 BLKFIL
         .else
-                ; 3.77: this arm runs ONLY when the spill failed - the
-                ; temp file could not be made (full disk, read-only CWD)
-                ; or not reopened, so STDIN stays streamed and the 3.76
-                ; ring carries the scrollback: far (up to 2048 slots) or
-                ; the near fallback (vCache's own paragraph, 64 slots).
+                ; 3.78: this arm runs ONLY when StdinSpillStart failed -
+                ; the temp could not be created (full disk, read-only
+                ; CWD), so STDIN stays streamed and the 3.76 ring carries
+                ; the scrollback: far (up to 2048 slots) or the near
+                ; fallback (vCache's own paragraph, 64 slots). A copy
+                ; that fails LATER rearms the ring itself (Copy's
+                ; @@rearm), so this arm is create-failure only.
                 call RingInit           ; sets ringN/ringMsk/ringSeg
         .endif
         ; 3.63 FIX (the "hex boot -> Alt+H -> the text view parses from a
@@ -6078,15 +6131,6 @@ Init proc
         call StatLoad                   ; "Loading <name>..." right away
 
         .if (isFile)
-        .if (spillDel)
-                ; 3.77: the STDIN spill already opened the temp (hFile) and
-                ; left its name in fName - skip the LFN probe/open entirely
-                ; and land on the shared seek-to-EOF block with the handle
-                ; in AX (the code below does "mov bx,ax"; AX is garbage on
-                ; this path until reloaded here).
-                mov ax,hFile
-                jmp @@opened
-        .endif
                 ; 3.00: LFN PROBE (AX=71A0h) on the file's own drive.
                 ; The volume serves the 71xx API when the call succeeds
                 ; and BX bit 14 ("supports DOS long filename functions")
@@ -6143,9 +6187,22 @@ Init proc
                 int 21h
                 mov ax,4C01h
                 int 21h
-@@opened:        .if (!spillDel)         ; 3.77: the spill path jumps here
-                mov hFile,ax           ; with hFile ALREADY set - the
-        .endif                          ; open block's AX is garbage then
+        .elseif (spillPend)
+                ; 3.78: PHASE 2 - the pipe drains HERE, after the chrome
+                ; painted (blue window, no text rows yet: the report's
+                ; request). Copy returns AX = the reopened handle and
+                ; isFile=1 on success; on failure it rearms the ring and
+                ; leaves isFile=0, so the tail below is skipped and the
+                ; session continues as the honest 3.76 stream view.
+                call StdinSpillCopy
+        .endif
+        .if (isFile)                    ; 3.78: the shared FILE tail - the
+                                        ; named-file arm falls through with
+                                        ; AX = the open handle, the spill
+                                        ; arm with AX = the reopened handle;
+                                        ; the ring path leaves isFile 0 and
+                                        ; skips all of it
+@@opened:       mov hFile,ax
                 ; size the file with one seek-to-EOF and rewind to BOF
                 ; (the fresh-open state has bBase=0 and a zero DOS
                 ; pointer: the invariant holds, FillBuf reads from 0).
@@ -6731,10 +6788,14 @@ RingInit proc
         sub ax,bx                       ; AX = the paragraphs we own
         sub ax,1000h                    ; minus the first 64 KiB
         jbe @@near                      ; nothing past it: near fallback
+        if USE386                       ; 3.78: smartpp's P4 merge - the
+        shr ax,4                        ; imm form is 186+, so the 8086
+        else                            ; build keeps the four-step /16
         shr ax,1                        ; paragraphs -> slots (/16: one slot
         shr ax,1                        ; is 256 bytes = 16 paragraphs)
         shr ax,1
         shr ax,1
+        endif
         mov bx,2048                     ; largest power-of-two fit, cap
 @@f:    cmp ax,bx                       ; 2048 (see the DS guard above)
         jae @@fgot
@@ -6882,8 +6943,10 @@ FillStdin proc
                                         ; status printed "Line 1" from its own
                                         ; +1 while the paint started at slot 0).
                                         ; The view top is line 1 = slot 1.
-        or al,al                        ; the break's AL rides here: 1 = the
+        test al,al                      ; the break's AL rides here: 1 = the
         jz @@fse                        ; view filled, 0 = EOF proved short
+                                        ; (3.78: smartpp's P8 - TEST answers
+                                        ; the same ZF without the write-back)
         ret
 @@fse:  mov eofSeen,1                   ; totLines is final (3.18's rule):
         ret                             ; the gauge/status go exact at once
@@ -13304,6 +13367,12 @@ hSpill          dw 0    ; 3.77: the spilled STDIN temp's write handle
                         ; soon as the copy ends; hFile then holds the
                         ; READ handle of the same path). 0 outside the
                         ; spill - Done's unlink gate reads it as a flag.
+spillPend       db 0    ; 3.78: 1 = StdinSpillStart created the temp
+                                ; and the copy is PENDING - the ring pick
+                                ; armed the file geometry and Init's file
+                                ; block must run StdinSpillCopy after the
+                                ; chrome paints. Copy clears it when the
+                                ; copy fails (the ring is rearmed there).
 spillDel        db 0    ; 3.77: 1 = hFile names OUR OWN temp file and
                         ; must be DELETED at exit (StdinSpill created
                         ; it). 0 = a user file, keep it. Deliberately
